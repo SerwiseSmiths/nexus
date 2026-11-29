@@ -209,7 +209,9 @@ describe('Provider assignment', () => {
         .set('Authorization', `Bearer ${token}`);
 
       expect(res.status).toBe(200);
-      expect(res.body.data.complaint.rejectedProviderIds).toContain(provider.id);
+      expect(res.body.data.complaint.rejections).toEqual([
+        { providerId: provider.id, createdAt: expect.any(String) },
+      ]);
     });
 
     it('re-triggers auto-assignment to a different eligible provider (fixed 2026-09-07 — previously the complaint stalled unassigned forever)', async () => {

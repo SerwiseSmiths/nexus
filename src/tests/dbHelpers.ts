@@ -1,5 +1,11 @@
-import { DeviceType } from '@prisma/client';
+import { DeviceType, Prisma } from '@prisma/client';
 import prisma from '@/services/prisma.service';
+
+// Money columns come back as Prisma.Decimal; this lets a ledger row be
+// compared with toMatchObject({ amount: 300 }).
+export function withNumericAmount<T extends { amount: Prisma.Decimal }>(row: T): Omit<T, 'amount'> & { amount: number } {
+  return { ...row, amount: row.amount.toNumber() };
+}
 
 // One group per DeviceType, mirroring the seed data the real migration
 // inserts — nexus_test is synced via `prisma db push` (not migrations), so
@@ -40,6 +46,7 @@ export async function resetAllTestTables() {
   await prisma.quote.deleteMany({});
   await prisma.complaintDevice.deleteMany({});
   await prisma.complaintLog.deleteMany({});
+  await prisma.complaintRejection.deleteMany({});
   await prisma.refreshToken.deleteMany({});
   await prisma.deviceToken.deleteMany({});
   await prisma.wallet.deleteMany({});

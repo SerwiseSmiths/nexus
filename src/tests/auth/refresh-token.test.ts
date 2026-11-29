@@ -5,6 +5,7 @@ import { resetAuthTables } from '../dbHelpers';
 import prisma from '@/services/prisma.service';
 import { config } from '@/configs';
 import { Role } from '@prisma/client';
+import { AuthService } from '@/services/auth.service';
 
 describe('POST /api/auth/refresh-token', () => {
   let app: import('express').Express;
@@ -25,7 +26,7 @@ describe('POST /api/auth/refresh-token', () => {
     const user = await prisma.user.create({ data: { phoneNo: '9998887770', role: Role.CUSTOMER } });
     const token = jwt.sign({ id: user.id }, config.jwt.secret as jwt.Secret, { expiresIn: '60d' });
     await prisma.refreshToken.create({
-      data: { token, userId: user.id, expiresAt: overrides.expiresAt ?? new Date(Date.now() + 60 * 24 * 60 * 60 * 1000) },
+      data: { tokenHash: AuthService.hashToken(token), userId: user.id, expiresAt: overrides.expiresAt ?? new Date(Date.now() + 60 * 24 * 60 * 60 * 1000) },
     });
     return { user, token };
   }
@@ -56,7 +57,7 @@ describe('POST /api/auth/refresh-token', () => {
     const user = await prisma.user.create({ data: { phoneNo: '9998887771', role: Role.CUSTOMER } });
     const expiredToken = jwt.sign({ id: user.id }, config.jwt.secret as jwt.Secret, { expiresIn: -10 });
     await prisma.refreshToken.create({
-      data: { token: expiredToken, userId: user.id, expiresAt: new Date(Date.now() + 1000) },
+      data: { tokenHash: AuthService.hashToken(expiredToken), userId: user.id, expiresAt: new Date(Date.now() + 1000) },
     });
 
     const res = await testRequest(app).post('/api/auth/refresh-token').send({ refreshToken: expiredToken });

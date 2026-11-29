@@ -69,8 +69,10 @@ describe('Assignment actions from the native popup', () => {
     const res = await respond(complaint.id, { token, action: 'reject' });
 
     expect(res.status).toBe(200);
-    const after = await prisma.complaint.findUniqueOrThrow({ where: { id: complaint.id } });
-    expect(after.rejectedProviderIds).toContain(provider.id);
+    const rejection = await prisma.complaintRejection.findUnique({
+      where: { complaintId_providerId: { complaintId: complaint.id, providerId: provider.id } },
+    });
+    expect(rejection).not.toBeNull();
   });
 
   it('refuses a token issued for a different complaint', async () => {

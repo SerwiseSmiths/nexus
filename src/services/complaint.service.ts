@@ -1,4 +1,4 @@
-import { ComplaintStage, NotificationEventType, NotificationType, PaymentOrderStatus, PaymentProvider, Prisma, QuoteStatus, Role, WorkHistoryEvent } from '@prisma/client';
+import { ComplaintLogEvent, ComplaintStage, NotificationEventType, NotificationType, PaymentOrderStatus, PaymentProvider, Prisma, QuoteStatus, Role, WorkHistoryEvent } from '@prisma/client';
 import type { Complaint, Quote } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import jwt from 'jsonwebtoken';
@@ -8,6 +8,7 @@ import { ApiError } from '@/utils/apiResponse';
 import { logger } from '@/utils/logger';
 import { describeZodError } from '@/utils/zodError';
 import { withSerializableRetry } from '@/utils/serializableRetry';
+import { toPaise, toRupees } from '@/utils/money';
 import { RealtimeService } from '@/services/realtime.service';
 import { NotificationService } from '@/services/notification.service';
 import { NotificationEventService } from '@/services/notification-event.service';
@@ -65,7 +66,13 @@ const COMPLAINT_INCLUDE = {
   // Dated timeline of every stage change / assignment / quote event — see
   // ComplaintService.logComplaintEvent.
   logs: {
+    orderBy: { createdAt: 'asc' as const },
+  },
+  // Providers who turned this job down or let it expire (replaces the old
+  // rejectedProviderIds array); auto-assignment skips them.
+  rejections: {
     where:   { isDeleted: false },
+    select:  { providerId: true, createdAt: true },
     orderBy: { createdAt: 'asc' as const },
   },
 } satisfies Prisma.ComplaintInclude;
@@ -233,10 +240,28 @@ function assignmentPushDetails(complaint: ComplaintWithRelations): Record<string
     address:       address ? formatDisplayAddress(address) : '',
     // The saved map pin — radix opens Maps at this exact point instead of
     // text-searching the address (which can land on the wrong building).
-    latitude:      address?.latitude ?? '',
-    longitude:     address?.longitude ?? '',
+    latitude:      address?.latitude != null ? String(address.latitude) : '',
+    longitude:     address?.longitude != null ? String(address.longitude) : '',
   };
   return Object.fromEntries(Object.entries(details).filter(([, v]) => v));
+}
+
+// A provider turned down (or let expire) this complaint's assignment.
+// Idempotent: a provider who rejects the same job twice keeps one row.
+async function recordRejection(tx: Prisma.TransactionClient, complaintId: string, providerId: string): Promise<void> {
+  await tx.complaintRejection.upsert({
+    where:  { complaintId_providerId: { complaintId, providerId } },
+    create: { complaintId, providerId },
+    update: { isDeleted: false },
+  });
+}
+
+async function rejectedProviderIdsFor(complaintId: string): Promise<string[]> {
+  const rows = await prisma.complaintRejection.findMany({
+    where:  { complaintId, isDeleted: false },
+    select: { providerId: true },
+  });
+  return rows.map((r) => r.providerId);
 }
 
 function emit(fn: () => Promise<unknown>): void {
@@ -250,7 +275,7 @@ function emit(fn: () => Promise<unknown>): void {
 // state change itself, not a best-effort side effect that's fine to lose.
 async function logComplaintEvent(params: {
   complaintId: string;
-  event: string;
+  event: ComplaintLogEvent;
   fromStage?: ComplaintStage | null;
   toStage?: ComplaintStage | null;
   actorId?: string | null;
@@ -816,26 +841,31 @@ export class ComplaintService {
     for (const complaint of expired) {
       if (!complaint.providerId) continue;
 
-      const rejectedProviderIds = [...complaint.rejectedProviderIds, complaint.providerId];
+      const expiredProviderId = complaint.providerId;
 
       // Guarded by `assignmentPending: true` in the WHERE clause, not just the
       // initial findMany above — closes the race where the provider opens the
       // app and claimPendingAssignment() clears the flag in between this
       // sweep's read and write. Without this check, a provider who claimed
       // their popup an instant before the sweep runs could still get yanked
-      // off the job it just showed them.
-      const { count } = await prisma.complaint.updateMany({
-        where: { id: complaint.id, assignmentPending: true },
-        data: {
-          providerId:         null,
-          providerAccepted:   false,
-          providerAcceptedAt: null,
-          assignmentPending:  false,
-          assignmentDeadline: null,
-          rejectedProviderIds,
-        },
+      // off the job it just showed them. The rejection row is written in the
+      // same transaction, only when the guarded update actually happened.
+      const count = await prisma.$transaction(async (tx) => {
+        const res = await tx.complaint.updateMany({
+          where: { id: complaint.id, assignmentPending: true },
+          data: {
+            providerId:         null,
+            providerAccepted:   false,
+            providerAcceptedAt: null,
+            assignmentPending:  false,
+            assignmentDeadline: null,
+          },
+        });
+        if (res.count > 0) await recordRejection(tx, complaint.id, expiredProviderId);
+        return res.count;
       });
       if (count === 0) continue;
+      const rejectedProviderIds = await rejectedProviderIdsFor(complaint.id);
 
       logger.info('[Complaint] Provider never opened app before assignment deadline — reassigning', {
         complaintId: complaint.id, providerId: complaint.providerId,
@@ -915,7 +945,13 @@ export class ComplaintService {
         providerId:         null,
         providerAccepted:   false,
         providerAcceptedAt: null,
-        rejectedProviderIds: { push: providerId },
+        rejections: {
+          upsert: {
+            where:  { complaintId_providerId: { complaintId, providerId } },
+            create: { providerId },
+            update: { isDeleted: false },
+          },
+        },
       },
       include: COMPLAINT_INCLUDE,
     });
@@ -951,7 +987,7 @@ export class ComplaintService {
     // reassigned it, despite the notification above promising "we are
     // finding another." Re-run auto-assign excluding everyone who's already
     // rejected this complaint.
-    emit(() => ComplaintService.autoAssignProvider(complaintId, updated.rejectedProviderIds));
+    emit(() => ComplaintService.autoAssignProvider(complaintId, updated.rejections.map((r) => r.providerId)));
 
     return updated;
   }
@@ -1047,7 +1083,7 @@ export class ComplaintService {
       where: { servicePartId_providerTierId: { servicePartId, providerTierId } },
     });
     if (!override || override.isDeleted || override.labour == null) return baseLabour;
-    return override.labour;
+    return toRupees(override.labour);
   }
 
   static async addQuote({ complaintId, requesterId, asAdmin, items, notes }: AddQuoteInput) {
@@ -1230,7 +1266,7 @@ export class ComplaintService {
       // actually do the repair before calling completeService() to advance to
       // PAYMENT. Zero-amount quotes skip both (nothing to pay for), same as before.
       const nextStage =
-        complaint.quote.totalAmount === 0
+        complaint.quote.totalAmount.isZero()
           ? ComplaintStage.COMPLETED
           : ComplaintStage.IN_PROGRESS;
 
@@ -1874,7 +1910,7 @@ export class ComplaintService {
     if (complaint.stage !== ComplaintStage.PAYMENT) {
       throw new ApiError(400, 'Cash can only be recorded once the job is awaiting payment');
     }
-    if (!complaint.quote || complaint.quote.totalAmount <= 0) {
+    if (!complaint.quote || complaint.quote.totalAmount.lessThanOrEqualTo(0)) {
       throw new ApiError(400, 'This complaint has no payable quote');
     }
 
@@ -1903,10 +1939,10 @@ export class ComplaintService {
     if (complaint.stage !== ComplaintStage.PAYMENT) {
       throw new ApiError(400, 'Complaint is not in PAYMENT stage');
     }
-    const totalAmount = complaint.quote?.totalAmount ?? 0;
+    const totalAmount = toRupees(complaint.quote?.totalAmount);
     if (totalAmount <= 0) throw new ApiError(400, 'This complaint has no payable quote');
 
-    const amountPaise = Math.round(totalAmount * 100);
+    const amountPaise = toPaise(complaint.quote!.totalAmount);
 
     const existing = await prisma.paymentOrder.findFirst({
       where: {
@@ -2016,7 +2052,7 @@ export class ComplaintService {
     if (complaint.stage !== ComplaintStage.PAYMENT) {
       throw new ApiError(409, `Complaint is ${complaint.stage}, no longer awaiting payment`);
     }
-    const expectedPaise = Math.round((complaint.quote?.totalAmount ?? 0) * 100);
+    const expectedPaise = toPaise(complaint.quote?.totalAmount ?? 0);
     if (amountPaidPaise < expectedPaise) {
       throw new ApiError(400, `Paid ₹${amountPaidPaise / 100}, expected ₹${expectedPaise / 100}`);
     }
@@ -2048,7 +2084,8 @@ export class ComplaintService {
     const providerId  = complaint.providerId;
     if (!providerId) throw new ApiError(400, 'Complaint has no assigned provider');
 
-    const totalAmount = complaint.quote?.totalAmount ?? 0;
+    // Plain rupees: WalletService takes numbers and converts back to Decimal.
+    const totalAmount = toRupees(complaint.quote?.totalAmount);
     const { laborTotal, hasExplicitSplit } = getQuoteLaborBreakdown(complaint.quote?.items);
     const paymentProvider =
       method === 'CASH' || method === 'ADMIN_CASH' ? PaymentProvider.CASH : PaymentProvider.RAZORPAY;

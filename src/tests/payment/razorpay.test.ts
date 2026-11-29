@@ -360,7 +360,7 @@ describe('Razorpay payments', () => {
       expect((await signedWebhook(app, event)).status).toBe(200);
 
       const wallet = await prisma.wallet.findUniqueOrThrow({ where: { userId: customer.id } });
-      expect(wallet.balance).toBe(250);
+      expect(Number(wallet.balance)).toBe(250);
       expect(await prisma.walletLedger.count({ where: { userId: customer.id } })).toBe(1);
       const after = await prisma.paymentOrder.findUniqueOrThrow({ where: { id: saved.id } });
       expect(after).toMatchObject({ status: 'CAPTURED', razorpayPaymentId: 'pay_test_1' });
@@ -406,7 +406,7 @@ describe('Razorpay payments', () => {
         expect.anything(),
       );
       const wallet = await prisma.wallet.findUniqueOrThrow({ where: { userId: customer.id } });
-      expect(wallet.balance).toBe(300);
+      expect(Number(wallet.balance)).toBe(300);
     });
 
     it('payment.authorized: does NOT fulfil while the payment is still only authorized', async () => {

@@ -15,7 +15,23 @@ const SUBSCRIPTION_INCLUDE = {
   },
 } as const;
 
+type VisitLike = { complaintId: string | null };
+
 export class SubscriptionService {
+  // ─── Services used (counted, not stored) ────────────────────────────────────
+  // A visit is "used" once a complaint is linked to it. The API still returns
+  // servicesUsed on every subscription so the apps don't change.
+
+  static async countUsed(subscriptionId: string): Promise<number> {
+    return prisma.subscriptionService.count({
+      where: { subscriptionId, isDeleted: false, complaintId: { not: null } },
+    });
+  }
+
+  private static withServicesUsed<T extends { services: VisitLike[] }>(sub: T): T & { servicesUsed: number } {
+    return { ...sub, servicesUsed: sub.services.filter((v) => v.complaintId !== null).length };
+  }
+
   // ─── Purchase ───────────────────────────────────────────────────────────────
 
   static async purchase(input: PurchaseSubscriptionInput) {
@@ -92,7 +108,7 @@ export class SubscriptionService {
 
     logger.info('Subscription purchased', { subscriptionId: subscription.id, userId, deviceTypeKey, planKey });
     TelegramService.notifySubscriptionCreated(subscription).catch(() => {});
-    return subscription;
+    return SubscriptionService.withServicesUsed(subscription);
   }
 
   // ─── List user subscriptions ─────────────────────────────────────────────────
@@ -100,11 +116,12 @@ export class SubscriptionService {
   static async listByUser(userId: string) {
     await SubscriptionService.syncExpiredForUser(userId);
 
-    return prisma.subscription.findMany({
+    const subs = await prisma.subscription.findMany({
       where:   { userId, isDeleted: false },
       include: SUBSCRIPTION_INCLUDE,
       orderBy: { createdAt: 'desc' },
     });
+    return subs.map(SubscriptionService.withServicesUsed);
   }
 
   // ─── Get by ID ───────────────────────────────────────────────────────────────
@@ -115,7 +132,7 @@ export class SubscriptionService {
       include: SUBSCRIPTION_INCLUDE,
     });
     if (!sub) throw new ApiError(404, 'Subscription not found');
-    return sub;
+    return SubscriptionService.withServicesUsed(sub);
   }
 
   // ─── Get active subscription for a device type ──────────────────────────────
@@ -123,7 +140,7 @@ export class SubscriptionService {
   static async getActiveByDeviceType(deviceTypeKey: string, userId: string) {
     await SubscriptionService.syncExpiredForDeviceType(deviceTypeKey, userId);
 
-    return prisma.subscription.findFirst({
+    const sub = await prisma.subscription.findFirst({
       where: {
         deviceTypeKey,
         userId,
@@ -132,6 +149,7 @@ export class SubscriptionService {
       },
       include: SUBSCRIPTION_INCLUDE,
     });
+    return sub ? SubscriptionService.withServicesUsed(sub) : null;
   }
 
   // ─── Active plan summary for hero grid ──────────────────────────────────────
@@ -180,16 +198,17 @@ export class SubscriptionService {
       data:  { complaintId },
     });
 
-    const newServicesUsed = sub.servicesUsed + 1;
-    const isExhausted = sub.maxServices !== -1 && newServicesUsed >= sub.maxServices;
+    // Counted from the visits themselves, so a visit that was already linked
+    // (updateMany above matched nothing) can't be counted twice.
+    const servicesUsed = await SubscriptionService.countUsed(subscriptionId);
+    const isExhausted = sub.maxServices !== -1 && servicesUsed >= sub.maxServices;
 
-    await prisma.subscription.update({
-      where: { id: subscriptionId },
-      data: {
-        servicesUsed: newServicesUsed,
-        ...(isExhausted && { status: SubscriptionStatus.EXPIRED }),
-      },
-    });
+    if (isExhausted) {
+      await prisma.subscription.update({
+        where: { id: subscriptionId },
+        data:  { status: SubscriptionStatus.EXPIRED },
+      });
+    }
   }
 
   // ─── Cancel subscription ─────────────────────────────────────────────────────
@@ -203,10 +222,12 @@ export class SubscriptionService {
       throw new ApiError(400, 'Only active subscriptions can be cancelled');
     }
 
-    return prisma.subscription.update({
-      where: { id },
-      data:  { status: SubscriptionStatus.CANCELLED },
+    const cancelled = await prisma.subscription.update({
+      where:   { id },
+      data:    { status: SubscriptionStatus.CANCELLED },
+      include: SUBSCRIPTION_INCLUDE,
     });
+    return SubscriptionService.withServicesUsed(cancelled);
   }
 
   // ─── Internal: sync expired statuses ─────────────────────────────────────────

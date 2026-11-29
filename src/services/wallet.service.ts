@@ -3,6 +3,7 @@ import prisma from '@/services/prisma.service';
 import { ApiError } from '@/utils/apiResponse';
 import { logger } from '@/utils/logger';
 import { withSerializableRetry } from '@/utils/serializableRetry';
+import { money, toRupees } from '@/utils/money';
 import type {
   CreditWalletInput,
   DebitWalletInput,
@@ -14,9 +15,8 @@ import type {
 
 type TxClient = Prisma.TransactionClient;
 
-// Balances are Float rupees — keep every computed balance to whole paise so
-// float error can't accumulate across ledger rows.
-const toPaiseRounded = (rupees: number) => Math.round(rupees * 100) / 100;
+// Balances are Decimal(12,2) rupees: all balance arithmetic below uses
+// Decimal (see @/utils/money), never JS floats.
 
 export class WalletService {
   // Returns the ledger row an earlier request with this idempotency key
@@ -35,13 +35,13 @@ export class WalletService {
   ) {
     if (!idempotencyKey) return null;
     const row = await tx.walletLedger.findFirst({
-      where: { userId, isDeleted: false, meta: { path: ['idempotencyKey'], equals: idempotencyKey } },
+      where: { userId, meta: { path: ['idempotencyKey'], equals: idempotencyKey } },
     });
     if (
       row &&
       (row.type !== expected.type ||
         row.source !== expected.source ||
-        toPaiseRounded(row.amount) !== toPaiseRounded(expected.amount))
+        !money(row.amount).equals(money(expected.amount)))
     ) {
       throw new ApiError(
         409,
@@ -134,8 +134,8 @@ export class WalletService {
           data:  { balance: { increment: amount } },
         })
       : wallet;
-    const closingBalance = toPaiseRounded(updatedWallet.balance);
-    const openingBalance = updateBalance ? toPaiseRounded(closingBalance - amount) : wallet.balance;
+    const closingBalance = money(updatedWallet.balance);
+    const openingBalance = updateBalance ? money(closingBalance.minus(amount)) : wallet.balance;
 
     const ledger = await tx.walletLedger.create({
       data: {
@@ -208,10 +208,10 @@ export class WalletService {
     const wallet = await tx.wallet.findUnique({ where: { userId } });
     if (!wallet) throw new ApiError(400, 'Customer wallet not found');
     if (!wallet.isActive) throw new ApiError(403, 'Customer wallet is inactive');
-    if (wallet.balance < amount) throw new ApiError(400, 'Insufficient wallet balance to complete this payment');
+    if (wallet.balance.lessThan(amount)) throw new ApiError(400, 'Insufficient wallet balance to complete this payment');
 
     const openingBalance = wallet.balance;
-    const closingBalance = toPaiseRounded(openingBalance - amount);
+    const closingBalance = money(openingBalance.minus(amount));
 
     await tx.wallet.update({ where: { id: wallet.id }, data: { balance: closingBalance } });
     await tx.walletLedger.create({
@@ -258,13 +258,13 @@ export class WalletService {
     if (
       updateBalance &&
       source !== WalletLedgerSource.ORDER_PAYMENT &&
-      wallet.balance < amount
+      wallet.balance.lessThan(amount)
     ) {
       throw new ApiError(400, 'Insufficient wallet balance');
     }
 
     const openingBalance = wallet.balance;
-    const closingBalance = updateBalance ? toPaiseRounded(openingBalance - amount) : openingBalance;
+    const closingBalance = updateBalance ? money(openingBalance.minus(amount)) : openingBalance;
 
     const [updatedWallet, ledger] = await Promise.all([
       updateBalance
@@ -413,12 +413,12 @@ export class WalletService {
         if (senderWallet.walletType !== recipientWallet.walletType) {
           throw new ApiError(400, 'Transfers are only allowed between wallets of the same type');
         }
-        if (senderWallet.balance < amount) throw new ApiError(400, 'Insufficient wallet balance');
+        if (senderWallet.balance.lessThan(amount)) throw new ApiError(400, 'Insufficient wallet balance');
 
         const senderOpening    = senderWallet.balance;
-        const senderClosing    = toPaiseRounded(senderOpening - amount);
+        const senderClosing    = money(senderOpening.minus(amount));
         const recipientOpening = recipientWallet.balance;
-        const recipientClosing = toPaiseRounded(recipientOpening + amount);
+        const recipientClosing = money(recipientOpening.plus(amount));
 
         await Promise.all([
           tx.wallet.update({ where: { id: senderWallet.id },    data: { balance: senderClosing } }),
@@ -451,7 +451,7 @@ export class WalletService {
           }),
         ]);
 
-        return { newBalance: senderClosing };
+        return { newBalance: toRupees(senderClosing) };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     ), 'Send money');
@@ -483,9 +483,9 @@ export class WalletService {
           where: { userId, status: PayoutRequestStatus.PENDING, isDeleted: false },
           _sum:  { amount: true },
         });
-        const available = toPaiseRounded(wallet.balance - (pending._sum.amount ?? 0));
-        if (available < amount) {
-          throw new ApiError(400, `Insufficient balance — ₹${Math.max(available, 0)} available after pending payout requests`);
+        const available = money(wallet.balance.minus(pending._sum.amount ?? 0));
+        if (available.lessThan(amount)) {
+          throw new ApiError(400, `Insufficient balance — ₹${Math.max(toRupees(available), 0)} available after pending payout requests`);
         }
 
         return tx.payoutRequest.create({
@@ -539,7 +539,7 @@ export class WalletService {
         if (needsDebit) {
           await WalletService.debitWalletTx(tx, {
             userId: payoutRequest.userId,
-            amount: payoutRequest.amount,
+            amount: toRupees(payoutRequest.amount),
             source: WalletLedgerSource.WITHDRAWAL,
             refId:  payoutRequest.id,
           });
@@ -557,12 +557,12 @@ export class WalletService {
 
     const [rows, total] = await Promise.all([
       prisma.walletLedger.findMany({
-        where:   { userId, isDeleted: false },
+        where:   { userId },
         orderBy: { createdAt: 'desc' },
         skip,
         take:    limit,
       }),
-      prisma.walletLedger.count({ where: { userId, isDeleted: false } }),
+      prisma.walletLedger.count({ where: { userId } }),
     ]);
 
     const entries = rows.map(e => ({

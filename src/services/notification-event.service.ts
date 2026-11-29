@@ -153,7 +153,7 @@ export class NotificationEventService {
         OR: [
           { providerId: userId },
           { userId },
-          { rejectedProviderIds: { has: userId } },
+          { rejections: { some: { providerId: userId } } },
           { notifications: { some: { userId } } },
         ],
       },
@@ -240,24 +240,24 @@ export class NotificationEventService {
 
   private static outcomeWhere(outcome: NotificationOutcome): Prisma.NotificationWhereInput {
     const has  = (event: NotificationEventType): Prisma.NotificationWhereInput =>
-      ({ events: { some: { event, isDeleted: false } } });
+      ({ events: { some: { event } } });
     switch (outcome) {
       case 'failed':
         return { status: NotificationStatus.FAILED };
       case 'no_report':
-        return { status: NotificationStatus.SENT, events: { none: { isDeleted: false } } };
+        return { status: NotificationStatus.SENT, events: { none: {} } };
       case 'delivered_not_opened':
         return {
           events: {
-            some: { event: { in: [NotificationEventType.DELIVERED, NotificationEventType.DISPLAYED] }, isDeleted: false },
-            none: { event: { in: OPENED_OR_ACTED }, isDeleted: false },
+            some: { event: { in: [NotificationEventType.DELIVERED, NotificationEventType.DISPLAYED] } },
+            none: { event: { in: OPENED_OR_ACTED } },
           },
         };
       case 'opened_no_action':
         return {
           AND: [
             has(NotificationEventType.OPENED),
-            { events: { none: { event: { in: ACTED_EVENTS }, isDeleted: false } } },
+            { events: { none: { event: { in: ACTED_EVENTS } } } },
           ],
         };
       case 'accepted':  return has(NotificationEventType.ACCEPTED);
@@ -277,7 +277,7 @@ export class NotificationEventService {
       ...(q.role && { user: { role: q.role } }),
       ...(q.type && { type: q.type }),
       ...(q.status && { status: q.status }),
-      ...(q.trackedOnly === 'true' && { events: { some: { isDeleted: false } } }),
+      ...(q.trackedOnly === 'true' && { events: { some: {} } }),
       ...(createdAt && { createdAt }),
       ...(search && {
         OR: [
@@ -305,7 +305,7 @@ export class NotificationEventService {
     const countWith = (outcome: NotificationOutcome) =>
       prisma.notification.count({ where: { AND: [base, NotificationEventService.outcomeWhere(outcome)] } });
     const countHas = (event: NotificationEventType) =>
-      prisma.notification.count({ where: { AND: [base, { events: { some: { event, isDeleted: false } } }] } });
+      prisma.notification.count({ where: { AND: [base, { events: { some: { event } } }] } });
 
     const [rows, total, sent, failed, delivered, displayed, opened, accepted, rejected, dismissed, timedOut, noReport] =
       await Promise.all([
@@ -317,7 +317,7 @@ export class NotificationEventService {
           include: {
             user:      { select: USER_SELECT },
             complaint: { select: { id: true, title: true, stage: true } },
-            events:    { where: { isDeleted: false }, orderBy: { occurredAt: 'asc' } },
+            events:    { orderBy: { occurredAt: 'asc' } },
           },
         }),
         prisma.notification.count({ where }),
@@ -347,7 +347,6 @@ export class NotificationEventService {
     const occurredAt = dateRange(q.from, q.to);
     const search = q.search;
     const where: Prisma.NotificationEventWhereInput = {
-      isDeleted: false,
       ...(q.userId && { userId: q.userId }),
       ...(q.complaintId && { complaintId: q.complaintId }),
       ...(q.notificationId && { notificationId: q.notificationId }),

@@ -7,6 +7,8 @@ import { DeviceTypeGroupService } from '@/services/device-type-group.service';
 import { ProviderSignupService } from '@/services/provider-signup.service';
 import { ApiError } from '@/utils/apiResponse';
 import { generateUniqueReferralCode } from '@/utils/referralCode';
+import { toRupees } from '@/utils/money';
+import { latitudeSchema, longitudeSchema } from '@/utils/validators';
 import type {
   UpdateProfileInput,
   UploadAvatarInput,
@@ -321,7 +323,7 @@ export class UserService {
     }
     for (const wallet of wallets) {
       const entry = stats.get(wallet.userId);
-      if (entry) entry.walletBalance = wallet.balance;
+      if (entry) entry.walletBalance = toRupees(wallet.balance);
     }
 
     return stats;
@@ -389,9 +391,20 @@ export class UserService {
       state:          address.state,
       pinCode:        address.pinCode,
       country:        address.country ?? 'India',
-      latitude:       address.latitude,
-      longitude:      address.longitude,
+      latitude:       UserService.parseCoordinate(latitudeSchema, address.latitude, 'latitude'),
+      longitude:      UserService.parseCoordinate(longitudeSchema, address.longitude, 'longitude'),
     };
+  }
+
+  private static parseCoordinate(
+    schema: typeof latitudeSchema,
+    value: number | string | undefined,
+    field: string,
+  ): number | undefined {
+    if (value === undefined) return undefined;
+    const parsed = schema.safeParse(value);
+    if (!parsed.success) throw new ApiError(400, `Invalid ${field}`);
+    return parsed.data;
   }
 
   /** Creates or updates the Address row backing a provider's current/Aadhar address
@@ -629,7 +642,7 @@ export class UserService {
 
   private static async getCustomerWalletBalance(customerId: string): Promise<number> {
     const wallet = await prisma.wallet.findUnique({ where: { userId: customerId } });
-    return wallet?.balance ?? 0;
+    return toRupees(wallet?.balance);
   }
 
   static async listCustomersWithStats(search?: string) {

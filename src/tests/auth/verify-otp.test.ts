@@ -134,7 +134,7 @@ describe('POST /api/auth/verify-otp', () => {
 
     const user = await prisma.user.findUnique({ where: { phoneNo: PHONE } });
     const wallet = await prisma.wallet.findUnique({ where: { userId: user!.id } });
-    expect(wallet?.balance).toBe(50);
+    expect(Number(wallet?.balance)).toBe(50);
   });
 
   it('logs in an existing user without creating a duplicate account, and sends a "new sign-in" push', async () => {

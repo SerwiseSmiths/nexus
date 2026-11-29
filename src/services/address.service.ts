@@ -11,8 +11,8 @@ export interface CreateAddressInput {
   city?: string;
   state?: string;
   country?: string;
-  latitude?: string;
-  longitude?: string;
+  latitude?: number;
+  longitude?: number;
   directionNote?: string;
 }
 

@@ -45,7 +45,7 @@ describe('Wallet money movements', () => {
       expect(second.status).toBe(200);
       expect(second.body.data.ledger.id).toBe(first.body.data.ledger.id);
       const wallet = await prisma.wallet.findUniqueOrThrow({ where: { userId: provider.id } });
-      expect(wallet.balance).toBe(600);
+      expect(Number(wallet.balance)).toBe(600);
       expect(await prisma.walletLedger.count({ where: { userId: provider.id } })).toBe(1);
     });
 
@@ -64,7 +64,7 @@ describe('Wallet money movements', () => {
         .send({ userId: provider.id, amount, source: 'WITHDRAWAL' });
 
       expect(res.status).toBe(400);
-      expect((await prisma.wallet.findUniqueOrThrow({ where: { userId: provider.id } })).balance).toBe(1000);
+      expect((await prisma.wallet.findUniqueOrThrow({ where: { userId: provider.id } })).balance.toNumber()).toBe(1000);
     });
 
     it('rejects a non-admin with 403', async () => {
@@ -91,11 +91,11 @@ describe('Wallet money movements', () => {
       );
 
       const wallet = await prisma.wallet.findUniqueOrThrow({ where: { userId: customer.id } });
-      expect(wallet.balance).toBe(100);
+      expect(Number(wallet.balance)).toBe(100);
       const ledger = await prisma.walletLedger.findMany({ where: { userId: customer.id } });
       expect(ledger).toHaveLength(10);
       // Each row's closing balance is consistent with its own opening balance.
-      for (const row of ledger) expect(row.closingBalance).toBeCloseTo(row.openingBalance + 10, 2);
+      for (const row of ledger) expect(Number(row.closingBalance)).toBeCloseTo(Number(row.openingBalance) + 10, 2);
     });
   });
 
@@ -126,7 +126,7 @@ describe('Wallet money movements', () => {
       expect((await approve()).status).toBe(200);
       expect((await approve()).status).toBe(409);
 
-      expect((await prisma.wallet.findUniqueOrThrow({ where: { userId: provider.id } })).balance).toBe(600);
+      expect((await prisma.wallet.findUniqueOrThrow({ where: { userId: provider.id } })).balance.toNumber()).toBe(600);
     });
 
     it('two admins approving at the same moment debit only once', async () => {
@@ -144,7 +144,7 @@ describe('Wallet money movements', () => {
       ));
 
       expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-      expect((await prisma.wallet.findUniqueOrThrow({ where: { userId: provider.id } })).balance).toBe(600);
+      expect((await prisma.wallet.findUniqueOrThrow({ where: { userId: provider.id } })).balance.toNumber()).toBe(600);
       expect(await prisma.walletLedger.count({ where: { userId: provider.id, source: 'WITHDRAWAL' } })).toBe(1);
     });
 
@@ -164,7 +164,7 @@ describe('Wallet money movements', () => {
 
       expect(paid.status).toBe(200);
       expect(paid.body.data.status).toBe('PAID');
-      expect((await prisma.wallet.findUniqueOrThrow({ where: { userId: provider.id } })).balance).toBe(600);
+      expect((await prisma.wallet.findUniqueOrThrow({ where: { userId: provider.id } })).balance.toNumber()).toBe(600);
     });
 
     it('an approved request can no longer be rejected (the debit is already done)', async () => {

@@ -2,6 +2,8 @@ import { PrismaClient } from "@prisma/client";
 import { PrismaNeon } from "@prisma/adapter-neon";
 import { neonConfig } from "@neondatabase/serverless";
 import ws from "ws";
+// Side effect: money (Decimal) columns serialize to JSON as numbers.
+import "@/utils/money";
 
 neonConfig.webSocketConstructor = ws;
 

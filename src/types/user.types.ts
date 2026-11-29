@@ -49,8 +49,9 @@ export interface ProviderAddressInput {
   state?: string;
   pinCode?: string;
   country?: string;
-  latitude?: string;
-  longitude?: string;
+  // Number, or a numeric string from older watchtower builds.
+  latitude?: number | string;
+  longitude?: number | string;
 }
 
 export interface BankAccountInput {

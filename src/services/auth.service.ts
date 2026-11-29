@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
+import { createHash } from "crypto";
 import { config } from "../configs";
 import prisma from "./prisma.service";
 import { sendOtpSms } from "./hanuotp.service";
@@ -176,13 +177,22 @@ export class AuthService {
 
     await prisma.refreshToken.create({
       data: {
-        token: refreshToken,
+        tokenHash: AuthService.hashToken(refreshToken),
         userId,
         expiresAt,
       },
     });
 
     return { accessToken, refreshToken };
+  }
+
+  // Refresh tokens are stored as their SHA-256 hex, never raw, so reading the
+  // RefreshToken table doesn't hand out live sessions. SHA-256 (not bcrypt) is
+  // enough here: the input is a long random JWT, not a guessable secret, and
+  // the hash has to be looked up directly. The migration that introduced this
+  // hashed existing rows with the same function, so old sessions still work.
+  static hashToken(token: string): string {
+    return createHash("sha256").update(token, "utf8").digest("hex");
   }
 
   static async refreshAccessToken(oldRefreshToken: string) {
@@ -193,7 +203,7 @@ export class AuthService {
     }
 
     const dbToken = await prisma.refreshToken.findUnique({
-      where: { token: oldRefreshToken },
+      where: { tokenHash: AuthService.hashToken(oldRefreshToken) },
       include: { user: true }
     });
 
@@ -213,12 +223,13 @@ export class AuthService {
   }
 
   static async logout(refreshToken: string, app?: DeviceApp) {
+    const tokenHash = AuthService.hashToken(refreshToken);
     const record = await prisma.refreshToken.findUnique({
-      where:  { token: refreshToken },
+      where:  { tokenHash },
       select: { userId: true },
     });
 
-    await prisma.refreshToken.deleteMany({ where: { token: refreshToken } });
+    await prisma.refreshToken.deleteMany({ where: { tokenHash } });
 
     if (record?.userId) {
       // Cleared before the "Signed Out" notice below so the signed-out device

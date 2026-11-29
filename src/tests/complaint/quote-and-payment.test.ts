@@ -3,7 +3,7 @@ import { ComplaintService } from '@/services/complaint.service';
 import { Role } from '@prisma/client';
 import { testRequest } from '../apiClient';
 import { getTestApp } from '../testApp';
-import { resetComplaintTables } from '../dbHelpers';
+import { resetComplaintTables, withNumericAmount } from '../dbHelpers';
 import { signAccessToken } from '../authHelpers';
 import { createUser, createAddressFor, createComplaintFor } from './fixtures';
 
@@ -49,7 +49,7 @@ describe('Quote flow', () => {
         .send({ items: [{ name: 'Compressor replacement', unitPrice: 1500, quantity: 1, labour: 700 }] });
 
       expect(res.status).toBe(201);
-      expect(res.body.data.quote.totalAmount).toBe(1500);
+      expect(Number(res.body.data.quote.totalAmount)).toBe(1500);
       expect(res.body.data.complaint.stage).toBe('APPROVAL');
     });
 
@@ -133,7 +133,7 @@ describe('Quote flow', () => {
           .send({ items: revisedItems, notes: 'Customer chose the cheaper fix' });
 
         expect(res.status).toBe(201);
-        expect(res.body.data.quote.totalAmount).toBe(1200);
+        expect(Number(res.body.data.quote.totalAmount)).toBe(1200);
         expect(res.body.data.quote.status).toBe('PENDING');
         expect(res.body.data.complaint.stage).toBe('APPROVAL');
 
@@ -154,7 +154,7 @@ describe('Quote flow', () => {
 
         expect(res.status).toBe(403);
         const quote = await prisma.quote.findUnique({ where: { complaintId: complaint.id } });
-        expect(quote?.totalAmount).toBe(1500);
+        expect(Number(quote?.totalAmount)).toBe(1500);
       });
 
       it('rejects an admin edit once the customer has already approved (stage moved on) with 400', async () => {
@@ -173,7 +173,7 @@ describe('Quote flow', () => {
         expect(res.status).toBe(400);
         const quote = await prisma.quote.findUnique({ where: { complaintId: complaint.id } });
         expect(quote?.status).toBe('APPROVED');
-        expect(quote?.totalAmount).toBe(1500);
+        expect(Number(quote?.totalAmount)).toBe(1500);
       });
     });
 
@@ -494,7 +494,7 @@ describe('Quote flow', () => {
       expect(res.body.data.complaint.stage).toBe('COMPLETED');
 
       const providerWallet = await prisma.wallet.findUnique({ where: { userId: provider.id } });
-      expect(providerWallet?.balance).toBe(300);
+      expect(Number(providerWallet?.balance)).toBe(300);
     });
 
     it('CASH: with a labour-split quote, credits labour then debits the full cash collected, netting the non-labour amount owed to the company (fixed 2026-09-27 â€” previously credited the full total, double-counting cash the provider already held)', async () => {
@@ -519,12 +519,12 @@ describe('Quote flow', () => {
       expect(res.status).toBe(200);
 
       const providerWallet = await prisma.wallet.findUnique({ where: { userId: provider.id } });
-      expect(providerWallet?.balance).toBe(300 - 600); // credited 300 labour, then debited the full 600 collected in cash
+      expect(Number(providerWallet?.balance)).toBe(300 - 600); // credited 300 labour, then debited the full 600 collected in cash
 
       const ledger = await prisma.walletLedger.findMany({ where: { walletId: providerWallet!.id }, orderBy: { createdAt: 'asc' } });
       expect(ledger).toHaveLength(2);
-      expect(ledger[0]).toMatchObject({ type: 'CREDIT', amount: 300 });
-      expect(ledger[1]).toMatchObject({ type: 'DEBIT', amount: 600 });
+      expect(withNumericAmount(ledger[0])).toMatchObject({ type: 'CREDIT', amount: 300 });
+      expect(withNumericAmount(ledger[1])).toMatchObject({ type: 'DEBIT', amount: 600 });
     });
 
     it('rejects WALLET from a provider with 400 and moves no money — a provider must never debit the customer\'s wallet', async () => {
@@ -547,7 +547,7 @@ describe('Quote flow', () => {
       const stillPayment = await prisma.complaint.findUnique({ where: { id: complaint.id } });
       expect(stillPayment?.stage).toBe('PAYMENT');
       const customerWallet = await prisma.wallet.findUnique({ where: { userId: customer.id } });
-      expect(customerWallet?.balance).toBe(1000);
+      expect(Number(customerWallet?.balance)).toBe(1000);
       const providerWallet = await prisma.wallet.findUnique({ where: { userId: provider.id } });
       expect(providerWallet).toBeNull();
     });
@@ -616,16 +616,16 @@ describe('Quote flow', () => {
       expect(res.body.data.complaint.stage).toBe('COMPLETED');
 
       const providerWallet = await prisma.wallet.findUnique({ where: { userId: provider.id } });
-      expect(providerWallet?.balance).toBe(300);
+      expect(Number(providerWallet?.balance)).toBe(300);
       const providerLedger = await prisma.walletLedger.findMany({ where: { walletId: providerWallet!.id } });
       expect(providerLedger).toHaveLength(1);
-      expect(providerLedger[0]).toMatchObject({ type: 'CREDIT', amount: 300, paymentProvider: 'CASH' });
+      expect(withNumericAmount(providerLedger[0])).toMatchObject({ type: 'CREDIT', amount: 300, paymentProvider: 'CASH' });
 
       const customerWallet = await prisma.wallet.findUnique({ where: { userId: customer.id } });
-      expect(customerWallet?.balance).toBe(1000); // wallet balance never used
+      expect(Number(customerWallet?.balance)).toBe(1000); // wallet balance never used
       const customerLedger = await prisma.walletLedger.findMany({ where: { walletId: customerWallet!.id } });
       expect(customerLedger).toHaveLength(1);
-      expect(customerLedger[0]).toMatchObject({
+      expect(withNumericAmount(customerLedger[0])).toMatchObject({
         type: 'DEBIT', amount: 600, paymentProvider: 'CASH', updateBalance: false, refId: complaint.id,
       });
       expect(customerLedger[0].meta).toMatchObject({ method: 'ADMIN_CASH', collectedBy: 'ADMIN', adminId: admin.id, note: 'Paid at shop' });
@@ -646,11 +646,11 @@ describe('Quote flow', () => {
       expect(res.body.data.complaint.stage).toBe('COMPLETED');
 
       const providerWallet = await prisma.wallet.findUnique({ where: { userId: provider.id } });
-      expect(providerWallet?.balance).toBe(300 - 600);
+      expect(Number(providerWallet?.balance)).toBe(300 - 600);
       const providerLedger = await prisma.walletLedger.findMany({ where: { walletId: providerWallet!.id }, orderBy: { createdAt: 'asc' } });
       expect(providerLedger).toHaveLength(2);
-      expect(providerLedger[0]).toMatchObject({ type: 'CREDIT', amount: 300 });
-      expect(providerLedger[1]).toMatchObject({ type: 'DEBIT', amount: 600 });
+      expect(withNumericAmount(providerLedger[0])).toMatchObject({ type: 'CREDIT', amount: 300 });
+      expect(withNumericAmount(providerLedger[1])).toMatchObject({ type: 'DEBIT', amount: 600 });
 
       // Same as the provider's own CASH path — customer ledger untouched.
       expect(await prisma.walletLedger.count({ where: { userId: customer.id } })).toBe(0);
@@ -681,7 +681,8 @@ describe('Quote flow', () => {
 
       expect(res.status).toBe(200);
       const customerWallet = await prisma.wallet.findUnique({ where: { userId: customer.id } });
-      expect(customerWallet).toMatchObject({ walletType: 'CUSTOMER', balance: 0 });
+      expect(customerWallet).toMatchObject({ walletType: 'CUSTOMER' });
+      expect(Number(customerWallet?.balance)).toBe(0);
     });
 
     it('rejects a second settlement of the same complaint with 400 and moves no more money', async () => {
@@ -693,7 +694,7 @@ describe('Quote flow', () => {
 
       expect(again.status).toBe(400);
       const providerWallet = await prisma.wallet.findUnique({ where: { userId: provider.id } });
-      expect(providerWallet?.balance).toBe(300);
+      expect(Number(providerWallet?.balance)).toBe(300);
     });
 
     it('rejects outside the PAYMENT stage with 400', async () => {
@@ -743,10 +744,10 @@ describe('Quote flow', () => {
 
       expect(updated.stage).toBe('COMPLETED');
       const providerWallet = await prisma.wallet.findUnique({ where: { userId: provider.id } });
-      expect(providerWallet?.balance).toBe(300);
+      expect(Number(providerWallet?.balance)).toBe(300);
       const customerLedger = await prisma.walletLedger.findMany({ where: { userId: customer.id } });
       expect(customerLedger).toHaveLength(1);
-      expect(customerLedger[0]).toMatchObject({ type: 'DEBIT', amount: 600, paymentProvider: 'RAZORPAY', updateBalance: false });
+      expect(withNumericAmount(customerLedger[0])).toMatchObject({ type: 'DEBIT', amount: 600, paymentProvider: 'RAZORPAY', updateBalance: false });
     });
 
     it('refuses an underpayment and leaves the complaint in PAYMENT', async () => {

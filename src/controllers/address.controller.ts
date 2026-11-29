@@ -4,6 +4,7 @@ import { AuthRequest } from "../middlewares/auth.middleware";
 import { AddressService } from "../services/address.service";
 import { autocompleteAddress, placeDetails, reverseGeocodeAddress } from "../services/geocode.service";
 import { ApiResponse } from "../utils/apiResponse";
+import { latitudeSchema, longitudeSchema } from "@/utils/validators";
 
 const createSchema = z.object({
   title: z.string().optional(),
@@ -16,8 +17,8 @@ const createSchema = z.object({
   city: z.string().optional(),
   state: z.string().optional(),
   country: z.string().optional(),
-  latitude: z.string().optional(),
-  longitude: z.string().optional(),
+  latitude: latitudeSchema.optional(),
+  longitude: longitudeSchema.optional(),
   directionNote: z.string().optional(),
 });
 

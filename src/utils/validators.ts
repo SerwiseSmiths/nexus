@@ -1,3 +1,21 @@
+import { z } from 'zod';
+
+// Latitude / longitude: stored as numbers, but older app builds send them as
+// strings ("23.0225"), so accept both. An empty string means "not set".
+const coordinate = (min: number, max: number) =>
+  z.union([z.number(), z.string()])
+    .transform((v, ctx) => {
+      if (typeof v === 'string' && v.trim() === '') return undefined;
+      const n = typeof v === 'number' ? v : Number(v.trim());
+      if (!Number.isFinite(n) || n < min || n > max) {
+        ctx.addIssue({ code: 'custom', message: `must be a number between ${min} and ${max}` });
+        return z.NEVER;
+      }
+      return n;
+    });
+export const latitudeSchema  = coordinate(-90, 90);
+export const longitudeSchema = coordinate(-180, 180);
+
 // 10 plain digits, no country code/spaces/punctuation — matches the format already
 // assumed everywhere else (TEST_PHONES, HanuOTP normalization). Deliberately not
 // restricted to the [6-9] Indian mobile prefix range: TEST_PHONES includes

@@ -193,6 +193,7 @@ model User {
   // Complaint relations
   complaintsAsCustomer Complaint[]      @relation("CustomerComplaints")
   complaintsAsProvider Complaint[]      @relation("ProviderComplaints")
+  complaintRejections  ComplaintRejection[] @relation("ProviderRejections")
   // Notification relations
   notifications        Notification[]
   notificationEvents   NotificationEvent[]
@@ -236,7 +237,7 @@ model ProviderProfile {
   createdAt        DateTime     @default(now())
   updatedAt        DateTime     @updatedAt
 
-  @@index([userId])
+  // userId is @unique, which already gives it an index.
   @@index([providerTierId])
 }
 
@@ -267,16 +268,18 @@ model ServicePartTierPricing {
   servicePartId  String
   providerTierId String
   providerTier   ProviderTier @relation(fields: [providerTierId], references: [id])
-  salesPrice     Float
-  expense        Float?
-  labour         Float?
-  maxDiscount    Float?
+  // Rupees. Money is Decimal(12,2) everywhere in this schema (PaymentOrder,
+  // which mirrors Razorpay, is the one exception: Int paise).
+  salesPrice     Decimal      @db.Decimal(12, 2)
+  expense        Decimal?     @db.Decimal(12, 2)
+  labour         Decimal?     @db.Decimal(12, 2)
+  maxDiscount    Decimal?     @db.Decimal(12, 2)
   isDeleted      Boolean      @default(false)
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
+  // The unique index's leading column already serves servicePartId lookups.
   @@unique([servicePartId, providerTierId])
-  @@index([servicePartId])
   @@index([providerTierId])
 }
 
@@ -298,13 +301,14 @@ model ProviderBankAccount {
   isDeleted         Boolean   @default(false)
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
-
-  @@index([providerProfileId])
+  // providerProfileId is @unique, which already gives it an index.
 }
 
 model RefreshToken {
   id        String   @id @default(uuid())
-  token     String   @unique
+  // SHA-256 hex of the refresh token. The raw token is never stored, so a
+  // database leak can't be replayed as a session (see AuthService.hashToken).
+  tokenHash String   @unique
   userId    String
   user      User     @relation(fields: [userId], references: [id])
   expiresAt DateTime
@@ -320,8 +324,6 @@ model Otp {
   expiresAt DateTime
   attempts  Int      @default(0)
   createdAt DateTime @default(now())
-
-  @@index([phoneNo])
 }
 
 model Address {
@@ -341,8 +343,8 @@ model Address {
   city               String?
   state              String?
   country            String           @default("India")
-  latitude           String?
-  longitude          String?
+  latitude           Float?
+  longitude          Float?
   directionNote      String?
   complaints         Complaint[]
   devices            Device[]
@@ -411,10 +413,10 @@ model Complaint {
   notes      String?
   stage      ComplaintStage @default(ENTRANCE)
 
-  // Provider assignment tracking
+  // Provider assignment tracking. Providers who turned this job down (or let
+  // the assignment expire) are rows in ComplaintRejection.
   providerAccepted    Boolean   @default(false)
   providerAcceptedAt  DateTime?
-  rejectedProviderIds String[]  @default([])
 
   // Job-assignment popup deferral — the full-screen "New Job" alert is only
   // shown to a provider during business hours (9am-6pm IST). An assignment
@@ -429,7 +431,8 @@ model Complaint {
   entryQrToken     String?   @unique
   entryQrExpiresAt DateTime?
 
-  // Rejection metadata
+  // Rejection metadata. rejectedBy is a User id, or "watchtower-admin" when
+  // an admin rejected it from watchtower, so it is not a foreign key.
   rejectionReason String?
   rejectedAt      DateTime?
   rejectedBy      String?
@@ -454,19 +457,38 @@ model Complaint {
   notifications      Notification[]
   notificationEvents NotificationEvent[]
   logs               ComplaintLog[]
+  rejections         ComplaintRejection[]
+  subscriptionVisits SubscriptionService[]
 
   isDeleted Boolean  @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  // entryQrToken is @unique, which already gives it an index.
   @@index([userId, isDeleted])
   @@index([providerId, isDeleted])
   @@index([stage])
   @@index([parentId])
   @@index([assignmentPending, assignmentDeadline])
-  @@index([entryQrToken])
   @@index([subscriptionId])
   @@index([groupId])
+}
+
+// One provider turning down (or letting expire) one complaint's assignment.
+// Auto-assignment skips every provider with a row here for that complaint.
+model ComplaintRejection {
+  id          String    @id @default(uuid())
+  complaintId String
+  complaint   Complaint @relation(fields: [complaintId], references: [id])
+  providerId  String
+  provider    User      @relation("ProviderRejections", fields: [providerId], references: [id])
+  isDeleted   Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  // The unique index's leading column already serves complaintId lookups.
+  @@unique([complaintId, providerId])
+  @@index([providerId])
 }
 
 // Every DeviceType belongs to exactly one active (non-deleted) group —
@@ -518,25 +540,41 @@ model ComplaintDevice {
 // ComplaintService.logComplaintEvent), never via the fire-and-forget `emit()`
 // helper used for notifications/realtime — a log entry must never silently
 // fail to land just because retries.
+//
+// Append-only: no isDeleted/updatedAt, and a database trigger
+// (forbid_update_append_only) rejects any UPDATE. Corrections are new rows.
 model ComplaintLog {
   id          String          @id @default(uuid())
   complaintId String
   complaint   Complaint       @relation(fields: [complaintId], references: [id])
-  // e.g. CREATED, STAGE_CHANGED, PROVIDER_ASSIGNED, PROVIDER_ACCEPTED,
-  // PROVIDER_REJECTED, QUOTE_ADDED, QUOTE_RESPONDED, REOPENED.
-  event       String
+  event       ComplaintLogEvent
   fromStage   ComplaintStage?
   toStage     ComplaintStage?
   // Who triggered this — null for system actions (auto-assign, the
-  // assignment-deadline sweep reassigning an unopened job).
+  // assignment-deadline sweep reassigning an unopened job). A User id, or
+  // "watchtower-admin" for watchtower admin actions, so not a foreign key.
   actorId     String?
   actorRole   Role?
   metadata    Json?
-  isDeleted   Boolean         @default(false)
   createdAt   DateTime        @default(now())
-  updatedAt   DateTime        @updatedAt
 
-  @@index([complaintId, isDeleted])
+  @@index([complaintId, createdAt])
+}
+
+enum ComplaintLogEvent {
+  CREATED
+  STAGE_CHANGED
+  PROVIDER_ASSIGNED
+  ASSIGNMENT_POPUP_DELIVERED
+  ASSIGNMENT_EXPIRED_REASSIGNING
+  PROVIDER_ACCEPTED
+  PROVIDER_REJECTED
+  QUOTE_ADDED
+  QUOTE_UPDATED
+  QUOTE_APPROVED
+  QUOTE_REJECTED
+  REOPENED
+  WHATSAPP_NUDGE_SENT
 }
 
 model ComplaintMedia {
@@ -557,14 +595,13 @@ model Quote {
   complaintId String      @unique
   complaint   Complaint   @relation(fields: [complaintId], references: [id])
   items       Json // [{ description: string, amount: number }]
-  totalAmount Float       @default(0)
+  totalAmount Decimal     @default(0) @db.Decimal(12, 2)
   notes       String?
   status      QuoteStatus @default(PENDING)
   isDeleted   Boolean     @default(false)
   createdAt   DateTime    @default(now())
   updatedAt   DateTime    @updatedAt
-
-  @@index([complaintId])
+  // complaintId is @unique, which already gives it an index.
 }
 
 // ─── Notification Models ──────────────────────────────────────────────────────
@@ -619,9 +656,9 @@ model NotificationEvent {
   // is when nexus received the report, which can be much later if it was
   // queued offline.
   occurredAt     DateTime
-  isDeleted      Boolean                 @default(false)
+  // Append-only like ComplaintLog: no isDeleted/updatedAt, UPDATE is
+  // rejected by the forbid_update_append_only trigger.
   createdAt      DateTime                @default(now())
-  updatedAt      DateTime                @updatedAt
 
   @@unique([notificationId, event])
   @@index([userId, occurredAt(sort: Desc)])
@@ -638,7 +675,7 @@ model Wallet {
   // walletType: CUSTOMER wallets are in-app spend/top-up balances; PROVIDER wallets are
   // accrued earnings that will eventually be withdrawn. Derived from User.role at creation.
   walletType     WalletType
-  balance        Float           @default(0)
+  balance        Decimal         @default(0) @db.Decimal(12, 2)
   isActive       Boolean         @default(true)
   isDeleted      Boolean         @default(false)
   ledger         WalletLedger[]
@@ -646,10 +683,12 @@ model Wallet {
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
 
-  @@index([userId])
+  // userId is @unique, which already gives it an index.
   @@index([walletType])
 }
 
+// Append-only: no isDeleted/updatedAt, and the forbid_update_append_only
+// trigger rejects any UPDATE. A wrong entry is fixed with a reversing entry.
 model WalletLedger {
   id              String             @id @default(uuid())
   walletId        String
@@ -658,18 +697,16 @@ model WalletLedger {
   user            User               @relation(fields: [userId], references: [id])
   type            WalletLedgerType
   source          WalletLedgerSource
-  amount          Float
-  openingBalance  Float
-  closingBalance  Float
+  amount          Decimal            @db.Decimal(12, 2)
+  openingBalance  Decimal            @db.Decimal(12, 2)
+  closingBalance  Decimal            @db.Decimal(12, 2)
   refId           String?
   meta            Json?
   // payment_provider: tracks which payment channel originated this entry
   paymentProvider PaymentProvider?
   // updateBalance: false means the entry is audit-only — wallet.balance was NOT changed
   updateBalance   Boolean            @default(true)
-  isDeleted       Boolean            @default(false)
   createdAt       DateTime           @default(now())
-  updatedAt       DateTime           @updatedAt
 
   @@index([walletId, createdAt(sort: Desc)])
   @@index([userId, createdAt(sort: Desc)])
@@ -683,9 +720,10 @@ model PayoutRequest {
   wallet        Wallet              @relation(fields: [walletId], references: [id])
   userId        String
   user          User                @relation(fields: [userId], references: [id])
-  amount        Float
+  amount        Decimal             @db.Decimal(12, 2)
   status        PayoutRequestStatus @default(PENDING)
   bankAccountRef Json?
+  // "watchtower-admin" (or a User id) — not a foreign key, see ComplaintLog.actorId.
   adminId       String?
   processedAt   DateTime?
   isDeleted     Boolean             @default(false)
@@ -736,8 +774,8 @@ model DeviceToken {
   createdAt DateTime       @default(now())
   updatedAt DateTime       @updatedAt
 
+  // token is @unique, which already gives it an index.
   @@index([userId])
-  @@index([token])
 }
 
 // ─── Payment Order Model ──────────────────────────────────────────────────────
@@ -749,8 +787,8 @@ model PaymentOrder {
   razorpayOrderId   String             @unique
   amount            Int // in paise
   status            PaymentOrderStatus @default(PENDING)
-  // purpose: "subscription" | "recharge" — drives fulfilment logic in webhook
-  purpose           String
+  // Drives fulfilment logic in the webhook.
+  purpose           PaymentPurpose
   // meta: snapshot of all data needed to fulfill the purpose after capture
   meta              Json
   razorpayPaymentId String? // populated after successful capture
@@ -758,9 +796,18 @@ model PaymentOrder {
   createdAt         DateTime           @default(now())
   updatedAt         DateTime           @updatedAt
 
+  // razorpayOrderId is @unique, which already gives it an index.
   @@index([userId, isDeleted])
-  @@index([razorpayOrderId])
   @@index([status])
+}
+
+// Values are lowercase because they are part of the API (clients send and
+// read them as-is). complaint_settlement is the complaint payment QR.
+enum PaymentPurpose {
+  subscription
+  recharge
+  complaint_payment
+  complaint_settlement
 }
 
 // ─── Payment Session Model ────────────────────────────────────────────────────
@@ -777,7 +824,7 @@ model PaymentSession {
   userId              String
   user                User                 @relation(fields: [userId], references: [id])
   phone               String // user's phone, matched against webhook contact field
-  purpose             String // subscription | recharge | complaint_payment
+  purpose             PaymentPurpose
   expectedAmountPaise Int // amount in paise, verified against webhook payload
   meta                Json // subscription details, addon list, etc.
   status              PaymentSessionStatus @default(PENDING)
@@ -805,13 +852,14 @@ model Subscription {
   planName       String
   planBadgeColor String? // hex color from CMS badge_color
   billingCycle   BillingCycle
-  planPrice      Float // base plan price before addons
+  planPrice      Decimal      @db.Decimal(12, 2) // base plan price before addons
   addons         Json         @default("[]") // [{ key, name, price }]
-  totalAmount    Float // planPrice + sum(addon prices)
+  totalAmount    Decimal      @db.Decimal(12, 2) // planPrice + sum(addon prices)
 
-  // Dual expiry: whichever fires first ends the subscription
+  // Dual expiry: whichever fires first ends the subscription.
+  // Services used = visits (SubscriptionService) linked to a complaint; it is
+  // counted, not stored, so it can't drift (see SubscriptionService.countUsed).
   maxServices  Int // -1 = unlimited (time-only expiry)
-  servicesUsed Int      @default(0)
   startDate    DateTime
   endDate      DateTime
 
@@ -836,13 +884,16 @@ model SubscriptionService {
   visitNumber    Int
   scheduledDate  DateTime? // informational estimated date for user
   completedDate  DateTime?
-  complaintId    String? // set when complaint is raised against this visit
+  // Set when a complaint is raised against this visit.
+  complaintId    String?
+  complaint      Complaint?   @relation(fields: [complaintId], references: [id])
   serviceKeys    Json         @default("[]") // service-part keys included in this visit
   isDeleted      Boolean      @default(false)
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
   @@index([subscriptionId])
+  @@index([complaintId])
 }
 
 // ─── OTA (hot-updater) Models ──────────────────────────────────────────────────

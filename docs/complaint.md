@@ -95,7 +95,7 @@ Every provider-scoped service method filters its `findFirst` by `providerId`, re
 `autoAssignProvider` (`service.ts:201-260`): filters active `PROVIDER` users, excludes `excludeIds`, matches `providerProfile.skills` against the complaint's device type **only if the complaint has a linked device** (unknown device type → matches any active provider), picks whoever has the fewest currently-open complaints. Zero matches → complaint stays unassigned, Telegram-alerts admins (`TelegramService.notifyNoProviderMatch`) — no retry loop of its own.
 
 **Two places call this and are meant to keep a complaint moving toward a provider — both had the same bug, both fixed 2026-09-12:**
-- `rejectAssignment` (`service.ts:466-503`) — clears `providerId`, pushes to `rejectedProviderIds`, sends a notification promising *"we are finding another [provider]."* Previously never actually called `autoAssignProvider` — the complaint just silently stalled unassigned until an admin manually reassigned it. Now re-runs `autoAssignProvider(complaintId, updated.rejectedProviderIds)` right after.
+- `rejectAssignment` (`service.ts:466-503`) — clears `providerId`, records a `ComplaintRejection` row (was the `rejectedProviderIds` array until 2026-11-27), sends a notification promising *"we are finding another [provider]."* Previously never actually called `autoAssignProvider` — the complaint just silently stalled unassigned until an admin manually reassigned it. Now re-runs `autoAssignProvider` right after, excluding every provider with a `ComplaintRejection` row.
 - `reopenComplaint` (`service.ts:809-863`) — creates a fresh complaint via a raw `prisma.complaint.create`, **not** the `createComplaint()` path, so it never went through the auto-assign side effect either, despite its own notification promising *"we are finding a provider."* Same fix, same reasoning.
 
 If you add a third path that creates or re-queues a complaint, check whether it needs the same `emit(() => ComplaintService.autoAssignProvider(...))` call — this bug shape has now appeared twice.
@@ -341,6 +341,12 @@ src/tests/dbHelpers.ts                  — resetAllTestTables, extended for Quo
 ---
 
 ## 14. Change Log
+
+- **2026-11-27** — Schema hardening (migration `20261127120000_schema_hardening`, manual on dev then prod):
+  - `Complaint.rejectedProviderIds[]` is replaced by the `ComplaintRejection` table (`complaintId`, `providerId` → `User`, unique per pair). `rejectAssignment` upserts a row, the assignment-deadline sweep writes one inside the same transaction as its guarded `updateMany`, and auto-assign excludes every rejecting provider. Complaint reads return `rejections: [{ providerId, createdAt }]` instead of `rejectedProviderIds`. Existing array entries were migrated (duplicates collapsed; the complaint's `updatedAt` is used as the timestamp since the array kept none).
+  - `ComplaintLog.event` is now the `ComplaintLogEvent` enum. `ComplaintLog` is append-only: `isDeleted`/`updatedAt` were dropped and a database trigger rejects UPDATE.
+  - `Quote.totalAmount` is `Decimal(12,2)`; quote/payment code works in `Decimal` via `@/utils/money` and API responses still return numbers.
+  - `ComplaintLog.actorId` and `Complaint.rejectedBy` stay plain strings: watchtower admin actions are recorded as `"watchtower-admin"`, which is not a `User` row.
 
 - **2026-11-25** — Job-offer notification tracking (§5.3): new `NotificationEvent` model + migration `20261125120000_add_notification_event`, `/notification-events` routes, ACCEPTED/REJECTED recorded inline in `acceptAssignment`/`rejectAssignment` (optional `surface` body), radix JS + native reporters, watchtower `/notifications` page plus "Notification events" on tickets, customers and providers. The test DB reset now clears `NotificationEvent` and `Notification` first.
 
