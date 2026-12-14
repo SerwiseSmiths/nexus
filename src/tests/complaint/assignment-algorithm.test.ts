@@ -1,3 +1,4 @@
+import supertest from 'supertest';
 import prisma from '@/services/prisma.service';
 import { ComplaintStage, Role } from '@prisma/client';
 import { config } from '@/configs';
@@ -774,6 +775,14 @@ describe('Complaint assignment algorithm', () => {
       const ok = await testRequest(app).post('/api/jobs/assignment-sweep').set('Authorization', 'Bearer test-cron-secret-123');
       expect(ok.status).toBe(200);
       expect(ok.body.data).toMatchObject({ skipped: false, expiredOffers: 0 });
+    });
+
+    it('needs no x-app-id header (cron-job.org sends only Authorization)', async () => {
+      config.cronSecret = 'test-cron-secret-123';
+      const res = await supertest(app).post('/api/jobs/assignment-sweep').set('Authorization', 'Bearer test-cron-secret-123');
+      expect(res.status).toBe(200);
+      const wrong = await supertest(app).post('/api/jobs/assignment-sweep').set('Authorization', 'Bearer nope');
+      expect(wrong.status).toBe(401);
     });
   });
 });

@@ -13,6 +13,10 @@ export const contextMiddleware = (req: AppContextRequest, res: Response, next: N
   // app context.
   if (req.originalUrl.startsWith('/api/ota/')) return next();
 
+  // Scheduled jobs are called by an external scheduler (cron-job.org), not an
+  // app — no x-app-id. Gated by Bearer CRON_SECRET in jobs.controller.ts.
+  if (req.originalUrl.startsWith('/api/jobs/')) return next();
+
   const appId = req.headers['x-app-id'];
 
   if (!appId) {
