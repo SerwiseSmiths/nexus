@@ -4,6 +4,7 @@ import { AddressController } from '@/controllers/address.controller';
 import { SubscriptionController } from '@/controllers/subscription.controller';
 import { WalletController } from '@/controllers/wallet.controller';
 import { HomeController } from '@/controllers/home.controller';
+import { ProviderDutyController } from '@/controllers/provider-duty.controller';
 import { auth } from '@/middlewares/auth.middleware';
 import { authorize } from '@/middlewares/authorize.middleware';
 import { Role } from '@prisma/client';
@@ -118,6 +119,84 @@ router.patch('/profile', auth, UserController.updateProfile);
  *         description: Skills updated successfully
  */
 router.patch('/skills', auth, authorize([Role.PROVIDER]), UserController.updateSkills);
+
+// ─── Duty switch (provider) ──────────────────────────────────────────────────
+
+/**
+ * @swagger
+ * /me/duty:
+ *   get:
+ *     summary: Get own duty status (provider)
+ *     description: >
+ *       Only on-duty providers are offered complaints. Inside the push hours
+ *       (default 9:00-17:00 IST) that is enough; outside them the provider must
+ *       also have the app open (see POST /me/heartbeat).
+ *       onDutySince is the start of the current on-duty stretch (null when off).
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Duty status fetched
+ *   patch:
+ *     summary: Switch own duty on or off (provider)
+ *     description: >
+ *       On: starts receiving job offers, and is offered any waiting complaint nearby.
+ *       Off: no new offers; unanswered offers are withdrawn with no penalty and go to
+ *       someone else; accepted jobs stay assigned. Idempotent.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [isOnDuty]
+ *             properties:
+ *               isOnDuty:
+ *                 type: boolean
+ *     responses:
+ *       200:
+ *         description: Duty status updated
+ *       400:
+ *         description: Validation error, or the provider account is inactive
+ */
+router.get('/duty', auth, authorize([Role.PROVIDER]), ProviderDutyController.getMyDuty);
+router.patch('/duty', auth, authorize([Role.PROVIDER]), ProviderDutyController.setMyDuty);
+
+/**
+ * @swagger
+ * /me/heartbeat:
+ *   post:
+ *     summary: Report whether the provider app is open (provider)
+ *     description: >
+ *       Radix sends active=true every minute while the app is open and
+ *       active=false when it goes to the background. Outside the push hours
+ *       (default 9:00-17:00 IST) only on-duty providers seen within the online
+ *       window (default 150 s) are offered complaints; coming online then
+ *       offers them waiting complaints.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [active]
+ *             properties:
+ *               active:
+ *                 type: boolean
+ *     responses:
+ *       200:
+ *         description: Heartbeat recorded — returns { online, isOnDuty, withinPushHours }
+ *       400:
+ *         description: Validation error
+ */
+router.post('/heartbeat', auth, authorize([Role.PROVIDER]), ProviderDutyController.heartbeat);
 
 /**
  * @swagger

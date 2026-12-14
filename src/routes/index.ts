@@ -21,6 +21,7 @@ import otaRoutes from './ota.route';
 import cacheRoutes from './cache.route';
 import whatsappRoutes from './whatsapp.route';
 import providerSignupRoutes from './provider-signup.route';
+import jobsRoutes from './jobs.route';
 import { RealtimeService } from '@/services/realtime.service';
 import { getSupabaseConfig } from '@/configs/supabase.config';
 
@@ -48,6 +49,7 @@ router.use('/ota', otaRoutes);
 router.use('/cache', cacheRoutes);
 router.use('/whatsapp', whatsappRoutes);
 router.use('/provider-signup', providerSignupRoutes);  // POST is public (website "Join Serwise")
+router.use('/jobs', jobsRoutes);  // scheduler-only, CRON_SECRET bearer (assignment sweep)
 
 // ─── Dev-only: test Supabase broadcast ───────────────────────────────────────
 // POST /api/debug/broadcast  { userId, event?, payload? }

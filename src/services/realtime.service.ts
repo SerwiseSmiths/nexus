@@ -241,12 +241,10 @@ export class RealtimeService {
     ]);
   }
 
-  // notifyProvider is false when the assignment lands outside the 9am-6pm
-  // business-hours window — the customer-facing event still fires, but the
-  // provider's own `complaint:assigned` channel (which drives the full-screen
-  // popup in radix) is held back until ComplaintService.claimPendingAssignment
-  // delivers it once the provider next opens the app. Watchtower always hears
-  // about it immediately.
+  // notifyProvider=false skips the provider's own `complaint:assigned` (which
+  // drives radix's full-screen accept/reject popup) — used for force
+  // assignment, where there is nothing to accept. The customer and watchtower
+  // always hear about it.
   static async emitProviderAssigned(complaint: BroadcastPayload, notifyProvider = true): Promise<void> {
     const payload = { complaint };
     await Promise.allSettled([

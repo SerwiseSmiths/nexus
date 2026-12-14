@@ -194,6 +194,7 @@ model User {
   complaintsAsCustomer Complaint[]      @relation("CustomerComplaints")
   complaintsAsProvider Complaint[]      @relation("ProviderComplaints")
   complaintRejections  ComplaintRejection[] @relation("ProviderRejections")
+  dutySessions         ProviderDutySession[] @relation("ProviderDutySessions")
   // Notification relations
   notifications        Notification[]
   notificationEvents   NotificationEvent[]
@@ -234,11 +235,55 @@ model ProviderProfile {
   providerTierId   String?
   providerTier     ProviderTier? @relation(fields: [providerTierId], references: [id])
   bankAccount      ProviderBankAccount?
+  // Duty switch (radix home screen, or an admin from watchtower). Only on-duty
+  // providers are offered complaints by auto-assignment — at any hour; there
+  // are no business hours. See docs/complaint-assignment-algorithm.md §3.
+  isOnDuty         Boolean      @default(false)
+  dutyChangedAt    DateTime?
+  // Offers this provider let expire without answering, in a row. Reset by any
+  // accept/reject or by going on duty; reaching the configured limit switches
+  // them off duty automatically.
+  consecutiveMissedOffers Int   @default(0)
+  // Last heartbeat from radix while the app was open (POST /me/heartbeat);
+  // null once the app goes to the background. Outside the push hours
+  // (docs/complaint-assignment-algorithm.md §3.6) only providers seen within
+  // the online window are offered complaints.
+  lastSeenAt       DateTime?
   createdAt        DateTime     @default(now())
   updatedAt        DateTime     @updatedAt
 
   // userId is @unique, which already gives it an index.
   @@index([providerTierId])
+  @@index([isOnDuty])
+}
+
+enum DutyActor {
+  PROVIDER
+  ADMIN
+  AUTO
+}
+
+// One continuous on-duty stretch. endedAt is null while the provider is still
+// on duty. Drives "days worked" for the equal-work ranking and watchtower's
+// attendance view.
+model ProviderDutySession {
+  id          String     @id @default(uuid())
+  providerId  String
+  provider    User       @relation("ProviderDutySessions", fields: [providerId], references: [id])
+  startedAt   DateTime   @default(now())
+  endedAt     DateTime?
+  startedBy   DutyActor
+  endedBy     DutyActor?
+  // Who switched it when that was an admin. A User id or "watchtower-admin",
+  // so not a foreign key (same convention as ComplaintLog.actorId).
+  startedByActorId String?
+  endedByActorId   String?
+  isDeleted   Boolean    @default(false)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  @@index([providerId, startedAt])
+  @@index([providerId, endedAt])
 }
 
 // Admin-configurable provider tier/level list, managed entirely in Watchtower
@@ -418,14 +463,26 @@ model Complaint {
   providerAccepted    Boolean   @default(false)
   providerAcceptedAt  DateTime?
 
-  // Job-assignment popup deferral — the full-screen "New Job" alert is only
-  // shown to a provider during business hours (9am-6pm IST). An assignment
-  // made outside that window is held here until the provider next opens the
-  // app (see ComplaintService.claimPendingAssignment); if they haven't opened
-  // it by assignmentDeadline, the sweep reassigns to a different provider
-  // (see ComplaintService.reassignExpiredPendingAssignments).
+  // assignmentDeadline: when an un-accepted offer to `providerId` expires
+  // (offer time + the configured timeout). The assignment sweep hands an
+  // expired offer to the next provider. Null once accepted / force-assigned.
+  // assignmentPending is legacy (the removed 9am-6pm deferral) — never set to
+  // true any more, kept only so rows deferred before the change still drain
+  // through claimPendingAssignments.
   assignmentPending  Boolean   @default(false)
   assignmentDeadline DateTime?
+  // Set when auto-assignment found nobody eligible (everyone off duty, out of
+  // range or busy); cleared on assignment. Waiting complaints are re-offered
+  // when a provider goes on duty or frees up, and by the sweep. Admins are
+  // alerted once, when it first becomes set.
+  waitingSince       DateTime?
+  // Assignment rounds (docs/complaint-assignment-algorithm.md §7). A provider
+  // who declines/ignores the offer is skipped for the rest of the round only.
+  // At the daily pool release, a pooled complaint someone declined starts a
+  // new round and earlier decliners become eligible again (ranked last).
+  // assignmentRoundStartedAt null = round 1, started at createdAt.
+  assignmentRound          Int       @default(1)
+  assignmentRoundStartedAt DateTime?
 
   // Physical entry QR (10-min expiry, provider scans on-site)
   entryQrToken     String?   @unique
@@ -470,6 +527,8 @@ model Complaint {
   @@index([stage])
   @@index([parentId])
   @@index([assignmentPending, assignmentDeadline])
+  @@index([providerAccepted, assignmentDeadline])
+  @@index([waitingSince])
   @@index([subscriptionId])
   @@index([groupId])
 }
@@ -482,6 +541,9 @@ model ComplaintRejection {
   complaint   Complaint @relation(fields: [complaintId], references: [id])
   providerId  String
   provider    User      @relation("ProviderRejections", fields: [providerId], references: [id])
+  // Complaint.assignmentRound this provider last declined in. Only rows for
+  // the complaint's current round exclude the provider.
+  round       Int       @default(1)
   isDeleted   Boolean   @default(false)
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
@@ -575,6 +637,10 @@ enum ComplaintLogEvent {
   QUOTE_REJECTED
   REOPENED
   WHATSAPP_NUDGE_SENT
+  ASSIGNMENT_OFFER_EXPIRED
+  ASSIGNMENT_OFFER_WITHDRAWN
+  ASSIGNMENT_WAITING
+  ASSIGNMENT_ROUND_STARTED
 }
 
 model ComplaintMedia {

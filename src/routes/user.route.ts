@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { Role } from '@prisma/client';
 import { UserController } from '@/controllers/user.controller';
+import { ProviderDutyController } from '@/controllers/provider-duty.controller';
 import { auth } from '@/middlewares/auth.middleware';
 import { authorize } from '@/middlewares/authorize.middleware';
 
@@ -213,6 +214,54 @@ router.patch('/providers/:id', auth, authorize([Role.ADMIN]), UserController.upd
  *       404: { description: Provider has no bank details to approve }
  */
 router.patch('/providers/:id/bank-account/approve', auth, authorize([Role.ADMIN]), UserController.approveProviderBankAccount);
+
+/**
+ * @swagger
+ * /user/providers/{id}/duty:
+ *   get:
+ *     summary: A provider's duty status and recent duty sessions (ADMIN)
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *       - in: query
+ *         name: days
+ *         schema: { type: integer, default: 30, maximum: 90 }
+ *         description: How far back to list duty sessions
+ *     responses:
+ *       200: { description: Duty status and sessions }
+ *       404: { description: Provider not found }
+ *   patch:
+ *     summary: Switch a provider on or off duty (ADMIN)
+ *     description: Same effect as the provider's own switch; recorded with the admin as actor.
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [isOnDuty]
+ *             properties:
+ *               isOnDuty: { type: boolean }
+ *     responses:
+ *       200: { description: Provider duty updated }
+ *       400: { description: Validation error, or the provider is inactive }
+ *       404: { description: Provider not found }
+ */
+router.get('/providers/:id/duty', auth, authorize([Role.ADMIN]), ProviderDutyController.getProviderDuty);
+router.patch('/providers/:id/duty', auth, authorize([Role.ADMIN]), ProviderDutyController.setProviderDuty);
 
 /**
  * @swagger

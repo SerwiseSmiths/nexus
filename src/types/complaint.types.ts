@@ -169,7 +169,34 @@ export interface AssignProviderInput extends Omit<AssignProviderDto, 'force'> {
   // complaint's audit log (see ComplaintService.logComplaintEvent).
   actorId?:   string;
   actorRole?: Role;
+  // Auto-assignment only: write only while the complaint has no provider, so
+  // concurrent dispatches can't double-assign (see assignProvider).
+  onlyIfUnassigned?: boolean;
+  // Auto-assignment only: why this provider was picked, stored on the
+  // PROVIDER_ASSIGNED audit-log row (assignment-ranking.service.ts).
+  ranking?: AssignmentRanking;
 }
+
+// Why auto-assignment picked a provider — stored on the PROVIDER_ASSIGNED
+// audit-log row (assignment-ranking.service.ts). A type alias, not an
+// interface, so it stays assignable to Prisma's JSON input type.
+export type AssignmentRanking = {
+  candidateCount: number;
+  /** Complaint.assignmentRound the offer was made in. */
+  round:          number;
+  /** The provider declined this complaint in an earlier round. */
+  declinedBefore: boolean;
+  jobsInWindow:   number;
+  daysWorked:     number;
+  jobsPerDay:     number;
+  openJobs:       number;
+  distanceKm:     number | null;
+  matchedBy:      'distance' | 'city' | 'no-location';
+  /** Offered by the pool dispatcher (matchPool) rather than on creation/reject. */
+  viaPool?:       boolean;
+  /** Made outside the push hours, so only providers with the app open were considered. */
+  onlineOnly:     boolean;
+};
 
 export interface AddQuoteInput extends AddQuoteDto {
   complaintId: string;
