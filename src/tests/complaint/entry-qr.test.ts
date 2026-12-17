@@ -82,7 +82,7 @@ describe('Entry QR flow', () => {
       const customer = await createUser(Role.CUSTOMER);
       const provider = await createUser(Role.PROVIDER);
       const address = await createAddressFor(customer.id);
-      const complaint = await createComplaintFor(customer.id, address.id, { providerId: provider.id });
+      const complaint = await createComplaintFor(customer.id, address.id, { providerId: provider.id, providerAccepted: true });
       const customerToken = signAccessToken(customer);
       const providerToken = signAccessToken(provider);
 
@@ -107,7 +107,7 @@ describe('Entry QR flow', () => {
       const customer = await createUser(Role.CUSTOMER);
       const provider = await createUser(Role.PROVIDER);
       const address = await createAddressFor(customer.id);
-      const complaint = await createComplaintFor(customer.id, address.id, { providerId: provider.id });
+      const complaint = await createComplaintFor(customer.id, address.id, { providerId: provider.id, providerAccepted: true });
       const customerToken = signAccessToken(customer);
       const providerToken = signAccessToken(provider);
 
@@ -126,7 +126,7 @@ describe('Entry QR flow', () => {
       const customer = await createUser(Role.CUSTOMER);
       const provider = await createUser(Role.PROVIDER);
       const address = await createAddressFor(customer.id);
-      const complaint = await createComplaintFor(customer.id, address.id, { providerId: provider.id });
+      const complaint = await createComplaintFor(customer.id, address.id, { providerId: provider.id, providerAccepted: true });
       const providerToken = signAccessToken(provider);
 
       await prisma.complaint.update({
@@ -159,6 +159,29 @@ describe('Entry QR flow', () => {
       expect(res.body.message).toBe('QR already validated');
     });
 
+    it('rejects scanning in before the provider accepted the job (fixed 2026-12-14)', async () => {
+      const customer = await createUser(Role.CUSTOMER);
+      const provider = await createUser(Role.PROVIDER);
+      const address = await createAddressFor(customer.id);
+      const complaint = await createComplaintFor(customer.id, address.id, { providerId: provider.id });
+      const customerToken = signAccessToken(customer);
+      const providerToken = signAccessToken(provider);
+
+      const genRes = await testRequest(app)
+        .post(`/api/complaint/${complaint.id}/qr/generate`)
+        .set('Authorization', `Bearer ${customerToken}`);
+
+      const res = await testRequest(app)
+        .post(`/api/complaint/${complaint.id}/qr/validate`)
+        .set('Authorization', `Bearer ${providerToken}`)
+        .send({ token: genRes.body.data.token });
+
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe('Accept this job before scanning the entry QR');
+      const stored = await prisma.complaint.findUnique({ where: { id: complaint.id } });
+      expect(stored?.stage).toBe('ENTRANCE');
+    });
+
     it('rejects a provider not assigned to the complaint with 404', async () => {
       const customer = await createUser(Role.CUSTOMER);
       const assignedProvider = await createUser(Role.PROVIDER);
@@ -181,7 +204,7 @@ describe('Entry QR flow', () => {
       const customer = await createUser(Role.CUSTOMER);
       const provider = await createUser(Role.PROVIDER);
       const address = await createAddressFor(customer.id);
-      const complaint = await createComplaintFor(customer.id, address.id, { providerId: provider.id });
+      const complaint = await createComplaintFor(customer.id, address.id, { providerId: provider.id, providerAccepted: true });
       const token = signAccessToken(provider);
 
       const res = await testRequest(app)

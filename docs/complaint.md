@@ -22,10 +22,12 @@ Every complaint carries a dated audit trail (`ComplaintLog`, see §6.5) of every
 ## 2. The State Machine
 
 ```
-ENTRANCE ──► QR_VALIDATED ──► ESTIMATION ──► APPROVAL ──► PAYMENT ──► COMPLETED
-    │              │               │             │            │
-    └──────────────┴───────────────┴─────────────┴────────────┴──► REJECTED
+ENTRANCE ──► QR_VALIDATED ──► ESTIMATION ──► APPROVAL ──► IN_PROGRESS ──► PAYMENT ──► COMPLETED
+    │              │               │             │             │             │
+    └──────────────┴───────────────┴─────────────┴─────────────┴─────────────┴──► REJECTED
 ```
+
+`PATCH /:id/stage` (`updateStage`) only performs `→ REJECTED` and ADMIN's `ENTRANCE → QR_VALIDATED` (since 2026-12-14); every other edge is owned by the endpoint in the table below.
 
 Defined in `STAGE_TRANSITIONS` (`src/services/complaint.service.ts:50-58`), enforced by `updateStage`. **`COMPLETED` and `REJECTED` are terminal** — no transition leaves them (a closed complaint can only move again via `POST /:id/reopen`, which creates a brand-new complaint row, not a stage change on the old one).
 
@@ -36,7 +38,8 @@ Not every stage change goes through `updateStage`/`STAGE_TRANSITIONS` — severa
 | `ENTRANCE → QR_VALIDATED` | `POST /:id/qr/validate` | token match + not expired |
 | `QR_VALIDATED → ESTIMATION` | `PATCH /:id/device` | only if currently `QR_VALIDATED` |
 | `* → APPROVAL` | `POST /:id/quote` | must be `QR_VALIDATED`/`ESTIMATION` |
-| `APPROVAL → PAYMENT` or `COMPLETED` | `PATCH /:id/quote/respond` | must be `APPROVAL`; zero-amount quotes skip straight to `COMPLETED` |
+| `APPROVAL → IN_PROGRESS` or `COMPLETED` | `PATCH /:id/quote/respond` | guarded on `APPROVAL` + `PENDING` quote; zero-amount quotes skip straight to `COMPLETED` |
+| `IN_PROGRESS → PAYMENT` | `completeService` | must be `IN_PROGRESS` |
 | `APPROVAL → REJECTED` | `PATCH /:id/quote/respond` (declined) | must be `APPROVAL` |
 | `PAYMENT → COMPLETED` | `PATCH /:id/complete-payment` | must be `PAYMENT` |
 
@@ -363,6 +366,16 @@ src/tests/dbHelpers.ts                  — resetAllTestTables, extended for Quo
 
 ## 14. Change Log
 
+- **2026-12-14** — Lifecycle review fixes (complaint.service.ts, strapi.service.ts):
+  - `PATCH /:id/stage` now only cancels (→ `REJECTED`), plus ADMIN's `ENTRANCE → QR_VALIDATED` QR skip. Every other forward step must go through its own endpoint — it used to allow `PAYMENT → COMPLETED` with no settlement (no cash offset, open UPI QRs still payable), `APPROVAL → IN_PROGRESS` without the customer's approval, and `ESTIMATION → APPROVAL` with no quote (stuck). Write is guarded on the read stage (409).
+  - `linkDevice` refuses COMPLETED/REJECTED complaints and no longer writes back the stage it read (that could revert a just-settled job to PAYMENT and let it be settled twice). `QR_VALIDATED → ESTIMATION` is a guarded write and now logs `STAGE_CHANGED`.
+  - `respondToQuote` claims `APPROVAL` + `PENDING` quote with a guarded write in one transaction (409) — a response racing a cancellation no longer resurrects the job, and a double approve can't record work history twice.
+  - `addQuote` (first submission) moves the stage with a guarded write together with the quote upsert, so it can't revive a REJECTED complaint.
+  - `addQuote` with `priceOverridden` 400s when the price is below the resolved labour (a CASH job would otherwise pay the provider more than the customer paid).
+  - `validateEntryQr` requires `providerAccepted` — scanning in an un-accepted offer took it out of reach of the expiry sweep / duty withdrawal.
+  - `reopenComplaint` checks a new `addressId` belongs to the customer.
+  - `/parts?deviceType=` matches case-insensitively (radix sent `AIR_CONDITIONER`, CMS keys are `air_conditioner`).
+  - Radix: list maps `IN_PROGRESS`; popup label/action follow the real stage; "Accept Job" for un-accepted offers; ApplianceSelect hides already-linked units and Continue advances even when every unit was pre-linked (reopen); listens for `complaint:payment_received`/`payment_failed` (was never-emitted `payment_done`); ApprovedQuote no longer offers "Task Complete" on a completed ₹0 job. Serwise: `IN_PROGRESS` stage handled (was falling back to the Entrance screen with an unusable QR button), reject sends reasons + confirms, detail polls every 10 s while open, expired entry QR can be regenerated, list refreshes on focus.
 - **2026-12-14** — Push hours + online-only offers (design doc §3.6, migration `20261214130000_provider_last_seen`, manual): `ProviderProfile.lastSeenAt`, `POST /me/heartbeat`, config `ASSIGNMENT_PUSH_HOURS_START_IST` (9) / `ASSIGNMENT_PUSH_HOURS_END_IST` (17) / `ASSIGNMENT_ONLINE_WINDOW_SECONDS` (150); pool release default moved 8 → 9 to start with the push hours. Radix: `useOnlineHeartbeat` in `RootStack`. 6 new tests (334 pass).
 - **2026-12-14** — Assignment pool + daily release (`docs/complaint-assignment-algorithm.md` §7, migration `20261214120000_assignment_rounds`, manual on dev then prod, after `20261207120000`):
   - `Complaint.assignmentRound` / `assignmentRoundStartedAt`, `ComplaintRejection.round`, log event `ASSIGNMENT_ROUND_STARTED`. A decline/miss/withdraw now excludes the provider for the current round only (was: forever), so a complaint every nearby provider declined no longer sits until the 7-day cutoff.

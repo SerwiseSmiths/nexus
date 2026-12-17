@@ -99,6 +99,7 @@ export async function createComplaintFor(
   addressId: string,
   overrides: Partial<{
     providerId: string;
+    providerAccepted: boolean;
     stage: string;
     deviceKey: DeviceKey;
     quantity: number;
@@ -114,6 +115,7 @@ export async function createComplaintFor(
       addressId,
       title: 'AC not cooling',
       providerId: overrides.providerId ?? null,
+      providerAccepted: overrides.providerAccepted ?? false,
       stage: (overrides.stage as any) ?? undefined,
       groupId,
       requestedDevices: [{ deviceKey, quantity: overrides.quantity ?? 1 }],

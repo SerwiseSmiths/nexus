@@ -790,9 +790,29 @@ export class ComplaintService {
       );
     }
 
+    // Every forward step except the admin's "skip QR" has its own endpoint that
+    // does the real work (linkDevice, addQuote, respondToQuote, completeService,
+    // settlePayment). Letting this generic endpoint jump them skipped that work:
+    // PAYMENT → COMPLETED here closed a job without settling it (no cash offset,
+    // open UPI QRs left payable), APPROVAL → IN_PROGRESS skipped the customer's
+    // approval, ESTIMATION → APPROVAL left a quote-less job stuck. So this
+    // endpoint only cancels (→ REJECTED) — plus ADMIN's ENTRANCE → QR_VALIDATED.
+    const isAdminQrSkip =
+      requesterRole === Role.ADMIN &&
+      complaint.stage === ComplaintStage.ENTRANCE &&
+      stage === ComplaintStage.QR_VALIDATED;
+    if (stage !== ComplaintStage.REJECTED && !isAdminQrSkip) {
+      throw new ApiError(
+        400,
+        `Use the dedicated action to move from ${complaint.stage} to ${stage}`,
+      );
+    }
+
     const oldStage = complaint.stage;
-    const updated = await prisma.complaint.update({
-      where: { id: complaintId },
+    // Guarded on the stage we just read, so a concurrent transition (e.g. a
+    // payment settling) can't be overwritten by this one.
+    const { count } = await prisma.complaint.updateMany({
+      where: { id: complaintId, stage: oldStage, isDeleted: false },
       data: {
         stage,
         ...(stage === ComplaintStage.REJECTED && {
@@ -801,6 +821,12 @@ export class ComplaintService {
           rejectedBy:      updatedById,
         }),
       },
+    });
+    if (count === 0) {
+      throw new ApiError(409, 'This complaint changed in the meantime. Refresh and try again.');
+    }
+    const updated = await prisma.complaint.findUniqueOrThrow({
+      where: { id: complaintId },
       include: COMPLAINT_INCLUDE,
     });
 
@@ -1427,7 +1453,17 @@ export class ComplaintService {
           part.provider_cut ?? 0,
         );
 
-        if (item.priceOverridden) return { ...item, labour };
+        if (item.priceOverridden) {
+          // A lowered price below the provider's labour would make a CASH job
+          // net-positive for the provider (credited labour > debited total).
+          if (labour > item.unitPrice) {
+            throw new ApiError(
+              400,
+              `"${item.name}": price ₹${item.unitPrice} is below the provider's labour of ₹${labour} — use a custom item to set both`,
+            );
+          }
+          return { ...item, labour };
+        }
         return { ...item, name: part.name, unitPrice: part.face_value, labour };
       }),
     );
@@ -1453,21 +1489,30 @@ export class ComplaintService {
       }
       quote = await prisma.quote.findUniqueOrThrow({ where: { complaintId } });
     } else {
-      quote = await prisma.quote.upsert({
-        where:  { complaintId },
-        update: { items: snapshotItems, totalAmount, notes: notes ?? null, status: QuoteStatus.PENDING },
-        create: { complaintId, items: snapshotItems, totalAmount, notes: notes ?? null },
+      // Stage move + quote write together, and only from the stage we read —
+      // an unguarded update here turned a complaint cancelled in the meantime
+      // (→ REJECTED) back into APPROVAL with a fresh PENDING quote.
+      quote = await prisma.$transaction(async (tx) => {
+        const { count } = await tx.complaint.updateMany({
+          where: { id: complaintId, stage: complaint.stage, isDeleted: false },
+          data:  { stage: ComplaintStage.APPROVAL },
+        });
+        if (count === 0) {
+          throw new ApiError(409, 'This complaint changed in the meantime. Refresh and try again.');
+        }
+        return tx.quote.upsert({
+          where:  { complaintId },
+          update: { items: snapshotItems, totalAmount, notes: notes ?? null, status: QuoteStatus.PENDING },
+          create: { complaintId, items: snapshotItems, totalAmount, notes: notes ?? null },
+        });
       });
     }
 
-    // Move stage to APPROVAL so customer can review (a revision is already there)
-    const updatedComplaint = isRevision
-      ? await prisma.complaint.findUniqueOrThrow({ where: { id: complaintId }, include: COMPLAINT_INCLUDE })
-      : await prisma.complaint.update({
-          where: { id: complaintId },
-          data:  { stage: ComplaintStage.APPROVAL },
-          include: COMPLAINT_INCLUDE,
-        });
+    // Stage is APPROVAL now (moved above; a revision was already there).
+    const updatedComplaint = await prisma.complaint.findUniqueOrThrow({
+      where: { id: complaintId },
+      include: COMPLAINT_INCLUDE,
+    });
 
     await logComplaintEvent({
       complaintId,
@@ -1498,6 +1543,33 @@ export class ComplaintService {
     return { complaint: updatedComplaint, quote };
   }
 
+  // Applies a customer's approve/reject only if the complaint is still in
+  // APPROVAL with a PENDING quote. The old plain update() let a response that
+  // raced a cancellation (→ REJECTED) resurrect the job, and a double approve
+  // on a zero quote record the work history twice.
+  private static async claimQuoteResponse(
+    complaintId: string,
+    complaintData: Prisma.ComplaintUpdateManyMutationInput,
+    quoteStatus: QuoteStatus,
+  ) {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.complaint.updateMany({
+        where: {
+          id:        complaintId,
+          stage:     ComplaintStage.APPROVAL,
+          isDeleted: false,
+          quote:     { status: QuoteStatus.PENDING },
+        },
+        data: complaintData,
+      });
+      if (count === 0) {
+        throw new ApiError(409, 'This quote is no longer pending approval. Refresh and try again.');
+      }
+      await tx.quote.update({ where: { complaintId }, data: { status: quoteStatus } });
+      return tx.complaint.findUniqueOrThrow({ where: { id: complaintId }, include: COMPLAINT_INCLUDE });
+    });
+  }
+
   static async respondToQuote({ complaintId, userId, approved, rejectionReason, asAdmin }: RespondToQuoteInput) {
     const complaint = await prisma.complaint.findFirst({
       where:   { id: complaintId, ...(asAdmin ? {} : { userId }), isDeleted: false },
@@ -1518,17 +1590,11 @@ export class ComplaintService {
           ? ComplaintStage.COMPLETED
           : ComplaintStage.IN_PROGRESS;
 
-      const [updatedComplaint] = await prisma.$transaction([
-        prisma.complaint.update({
-          where: { id: complaintId },
-          data:  { stage: nextStage },
-          include: COMPLAINT_INCLUDE,
-        }),
-        prisma.quote.update({
-          where: { complaintId },
-          data:  { status: QuoteStatus.APPROVED },
-        }),
-      ]);
+      const updatedComplaint = await ComplaintService.claimQuoteResponse(
+        complaintId,
+        { stage: nextStage },
+        QuoteStatus.APPROVED,
+      );
 
       await logComplaintEvent({
         complaintId,
@@ -1563,22 +1629,16 @@ export class ComplaintService {
       return updatedComplaint;
     } else {
       // Rejected — customer declined the quote, close the complaint
-      const [updatedComplaint] = await prisma.$transaction([
-        prisma.complaint.update({
-          where: { id: complaintId },
-          data:  {
-            stage:           ComplaintStage.REJECTED,
-            rejectionReason: rejectionReason ?? null,
-            rejectedAt:      new Date(),
-            rejectedBy:      userId,
-          },
-          include: COMPLAINT_INCLUDE,
-        }),
-        prisma.quote.update({
-          where: { complaintId },
-          data:  { status: QuoteStatus.REJECTED },
-        }),
-      ]);
+      const updatedComplaint = await ComplaintService.claimQuoteResponse(
+        complaintId,
+        {
+          stage:           ComplaintStage.REJECTED,
+          rejectionReason: rejectionReason ?? null,
+          rejectedAt:      new Date(),
+          rejectedBy:      userId,
+        },
+        QuoteStatus.REJECTED,
+      );
 
       await logComplaintEvent({
         complaintId,
@@ -1637,6 +1697,10 @@ export class ComplaintService {
       }
     }
 
+    if (complaint.stage === ComplaintStage.COMPLETED || complaint.stage === ComplaintStage.REJECTED) {
+      throw new ApiError(400, 'This complaint is already closed');
+    }
+
     const linkedDeviceIds: string[] = [];
     for (const item of devices) {
       if (item.deviceId) {
@@ -1675,12 +1739,31 @@ export class ComplaintService {
       skipDuplicates: true,
     });
 
-    const wasQrValidated = complaint.stage === ComplaintStage.QR_VALIDATED;
-    const updated = await prisma.complaint.update({
+    // Only QR_VALIDATED → ESTIMATION is a stage change here, and it's a guarded
+    // write. This used to write back the stage read at the top unconditionally,
+    // so a settlement (PAYMENT → COMPLETED) or a quote (→ APPROVAL) landing in
+    // between got reverted — a COMPLETED job could go back to PAYMENT and be
+    // settled (and the provider credited) a second time.
+    let wasQrValidated = false;
+    if (complaint.stage === ComplaintStage.QR_VALIDATED) {
+      const { count } = await prisma.complaint.updateMany({
+        where: { id: complaintId, stage: ComplaintStage.QR_VALIDATED },
+        data:  { stage: ComplaintStage.ESTIMATION },
+      });
+      wasQrValidated = count > 0;
+      if (wasQrValidated) {
+        await logComplaintEvent({
+          complaintId,
+          event:     'STAGE_CHANGED',
+          fromStage: ComplaintStage.QR_VALIDATED,
+          toStage:   ComplaintStage.ESTIMATION,
+          actorId:   requesterId,
+          actorRole: requesterRole,
+        });
+      }
+    }
+    const updated = await prisma.complaint.findUniqueOrThrow({
       where: { id: complaintId },
-      data: {
-        stage: wasQrValidated ? ComplaintStage.ESTIMATION : complaint.stage,
-      },
       include: COMPLAINT_INCLUDE,
     });
 
@@ -1745,6 +1828,12 @@ export class ComplaintService {
 
     if (complaint.stage !== ComplaintStage.ENTRANCE) {
       throw new ApiError(400, 'QR already validated');
+    }
+    // An un-accepted offer can still be taken back (expiry sweep, going off
+    // duty) — but only while in ENTRANCE. Scanning in before accepting moved
+    // the job out of reach of both, leaving it "not accepted" forever.
+    if (!complaint.providerAccepted) {
+      throw new ApiError(400, 'Accept this job before scanning the entry QR');
     }
     if (complaint.entryQrToken !== token) {
       throw new ApiError(400, 'Invalid QR token');
@@ -1896,6 +1985,16 @@ export class ComplaintService {
     }
 
     const ownerId = asAdmin ? original.userId : userId;
+
+    // A new address must belong to the complaint's customer (same rule as
+    // createComplaint) — otherwise a job could be dispatched to someone else's
+    // address, or to a deleted one.
+    if (addressId && addressId !== original.addressId) {
+      const address = await prisma.address.findFirst({
+        where: { id: addressId, userId: ownerId, isDeleted: false },
+      });
+      if (!address) throw new ApiError(404, 'Address not found');
+    }
 
     let newComplaint = await prisma.complaint.create({
       data: {
