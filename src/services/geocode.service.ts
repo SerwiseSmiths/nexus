@@ -17,6 +17,14 @@ export interface AddressPrediction {
   pinCode?: string;
 }
 
+export interface GeoPoint {
+  lat: number;
+  lng: number;
+}
+
+/** Surat, the first city Serwise serves — search is ranked around it when the caller sends no location. */
+const DEFAULT_SEARCH_CENTER: GeoPoint = { lat: 21.1702, lng: 72.8311 };
+
 interface OlaAddressComponent {
   long_name?: string;
   short_name?: string;
@@ -31,11 +39,15 @@ const pickComponent = (components: OlaAddressComponent[], ...types: string[]): s
   return undefined;
 };
 
-export const autocompleteAddress = async (input: string): Promise<AddressPrediction[]> => {
+/** `near` only ranks nearby matches first; places anywhere in India are still returned. */
+export const autocompleteAddress = async (
+  input: string,
+  near: GeoPoint = DEFAULT_SEARCH_CENTER,
+): Promise<AddressPrediction[]> => {
   const apiKey = config.olaMapsApiKey;
 
   const response = await axios.get("https://api.olamaps.io/places/v1/autocomplete", {
-    params: { input, api_key: apiKey },
+    params: { input, location: `${near.lat},${near.lng}`, api_key: apiKey },
   });
 
   const predictions: any[] = response.data?.predictions ?? [];
@@ -51,6 +63,8 @@ export const autocompleteAddress = async (input: string): Promise<AddressPredict
   }));
 };
 
+/** Describes the exact point asked for. Ola's result carries the coordinates of the nearest
+ *  known place (often tens of metres away), so they must not replace the caller's pin. */
 export const reverseGeocodeAddress = async (lat: number, lng: number): Promise<AddressPrediction | null> => {
   const apiKey = config.olaMapsApiKey;
 
@@ -61,7 +75,7 @@ export const reverseGeocodeAddress = async (lat: number, lng: number): Promise<A
   const results: any[] = response.data?.results ?? [];
   if (!results.length) return null;
 
-  return toStructuredPrediction(results[0], lat, lng);
+  return { ...toStructuredPrediction(results[0], lat, lng), lat, lng };
 };
 
 /** Autocomplete coordinates are rounded to 4 decimals (~11 m); place details
