@@ -150,12 +150,35 @@ router.patch('/email', auth, UserController.updateEmail);
  *               providerTierId: { type: string, nullable: true, description: "id of a provider tier from GET /provider-tiers" }
  *               imageBase64:    { type: string }
  *               imageMimeType:  { type: string }
+ *               convertCustomerId: { type: string, description: "Turn this existing customer (who must own phoneNo) into the provider, keeping their account and history, instead of creating a new account" }
  *     responses:
  *       201: { description: Provider created successfully }
- *       409: { description: Phone number or email already in use }
+ *       409: { description: "Phone number or email already in use, or the customer can't be converted (open bookings or an active plan)" }
  */
 router.get('/providers', auth, authorize([Role.ADMIN]), UserController.listProviders);
 router.post('/providers', auth, authorize([Role.ADMIN]), UserController.createProvider);
+
+/**
+ * @swagger
+ * /user/phone-lookup:
+ *   get:
+ *     summary: Find the account that holds a phone number (ADMIN)
+ *     description: >
+ *       Used when adding a provider. For a customer, conversionBlockers lists
+ *       what stops them being converted (empty when they can be).
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: phoneNo
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: "data.account is the account, or null when the number is free" }
+ *       400: { description: Invalid phone number }
+ */
+router.get('/phone-lookup', auth, authorize([Role.ADMIN]), UserController.lookupPhone);
 
 /**
  * @swagger

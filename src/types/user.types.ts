@@ -73,6 +73,8 @@ export interface CreateProviderBody {
   providerTierId?: string | null;
   imageBase64?: string;
   imageMimeType?: string;
+  /** Turn this existing customer (who must own phoneNo) into the provider instead of creating a new account. */
+  convertCustomerId?: string;
 }
 
 export interface CreateProviderInput extends CreateProviderBody {}
