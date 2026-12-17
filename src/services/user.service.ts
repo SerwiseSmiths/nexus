@@ -439,6 +439,20 @@ export class UserService {
     return created.id;
   }
 
+  // phoneNo is unique across every role and includes soft-deleted accounts, so
+  // the check must cover those too. Says which kind of account holds the number
+  // so the admin knows where to look.
+  private static async assertPhoneAvailable(phoneNo: string): Promise<void> {
+    const existing = await prisma.user.findUnique({
+      where:  { phoneNo: phoneNo.trim() },
+      select: { role: true, isDeleted: true },
+    });
+    if (!existing) return;
+
+    const account = `${existing.isDeleted ? 'deleted ' : ''}${existing.role.toLowerCase()}`;
+    throw new ApiError(409, `A user with this phone number already exists (existing ${account} account)`);
+  }
+
   static async createProvider({
     firstName,
     lastName,
@@ -459,8 +473,7 @@ export class UserService {
       throw new ApiError(400, 'Phone number is required');
     }
 
-    const existing = await prisma.user.findFirst({ where: { phoneNo, isDeleted: false } });
-    if (existing) throw new ApiError(409, 'A user with this phone number already exists');
+    await UserService.assertPhoneAvailable(phoneNo);
 
     if (email) {
       const existingEmail = await prisma.user.findFirst({ where: { email, isDeleted: false } });
@@ -543,9 +556,8 @@ export class UserService {
       await assertValidProviderTierId(providerTierId);
     }
 
-    if (phoneNo && phoneNo !== provider.phoneNo) {
-      const existing = await prisma.user.findFirst({ where: { phoneNo, isDeleted: false } });
-      if (existing) throw new ApiError(409, 'A user with this phone number already exists');
+    if (phoneNo && phoneNo.trim() !== provider.phoneNo) {
+      await UserService.assertPhoneAvailable(phoneNo);
     }
     if (email && email !== provider.email) {
       const existingEmail = await prisma.user.findFirst({ where: { email, isDeleted: false } });
@@ -627,8 +639,7 @@ export class UserService {
       throw new ApiError(400, 'Phone number is required');
     }
 
-    const existing = await prisma.user.findFirst({ where: { phoneNo, isDeleted: false } });
-    if (existing) throw new ApiError(409, 'A user with this phone number already exists');
+    await UserService.assertPhoneAvailable(phoneNo);
 
     if (email) {
       const existingEmail = await prisma.user.findFirst({ where: { email, isDeleted: false } });
