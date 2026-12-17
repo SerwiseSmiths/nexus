@@ -3,7 +3,7 @@ import { testRequest } from '../apiClient';
 import { getTestApp } from '../testApp';
 import { resetAllTestTables } from '../dbHelpers';
 import { signAccessToken } from '../authHelpers';
-import { createComplaintFor, createLocatedAddressFor } from '../complaint/fixtures';
+import { createAddressFor, createComplaintFor } from '../complaint/fixtures';
 import prisma from '@/services/prisma.service';
 
 const PHONE = '9876500021';
@@ -56,7 +56,7 @@ describe('Converting a customer into a provider', () => {
 
   it('keeps the same account, history and email, and switches role and wallet type', async () => {
     const customer = await createCustomer();
-    const address = await createLocatedAddressFor(customer.id, {});
+    const address = await createAddressFor(customer.id);
     const past = await createComplaintFor(customer.id, address.id, { stage: 'COMPLETED' });
 
     const res = await convert(customer.id);
@@ -77,7 +77,7 @@ describe('Converting a customer into a provider', () => {
 
   it('refuses while the customer has an open booking or an active plan, changing nothing', async () => {
     const customer = await createCustomer();
-    const address = await createLocatedAddressFor(customer.id, {});
+    const address = await createAddressFor(customer.id);
     await createComplaintFor(customer.id, address.id);
     await prisma.subscription.create({
       data: {
