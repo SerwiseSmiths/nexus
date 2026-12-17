@@ -1,4 +1,4 @@
-import { ComplaintStage, DeviceType, Prisma, Role } from '@prisma/client';
+import { ComplaintStage, DeviceType, Prisma, Role, SubscriptionStatus, WalletType } from '@prisma/client';
 import prisma from '@/services/prisma.service';
 import { UploadService } from '@/services/upload.service';
 import { AddressService } from '@/services/address.service';
@@ -453,6 +453,79 @@ export class UserService {
     throw new ApiError(409, `A user with this phone number already exists (existing ${account} account)`);
   }
 
+  // What stops a customer becoming a provider. A provider can't reach the
+  // customer endpoints, so an open booking or a paid plan would be stranded.
+  private static async getConversionBlockers(db: Prisma.TransactionClient, customerId: string): Promise<string[]> {
+    const [openBookings, activePlans] = await Promise.all([
+      db.complaint.count({
+        where: {
+          userId:    customerId,
+          isDeleted: false,
+          stage:     { notIn: [ComplaintStage.COMPLETED, ComplaintStage.REJECTED] },
+        },
+      }),
+      db.subscription.count({
+        where: { userId: customerId, isDeleted: false, status: SubscriptionStatus.ACTIVE, endDate: { gt: new Date() } },
+      }),
+    ]);
+
+    return [
+      ...(openBookings > 0 ? [`${openBookings} open booking${openBookings > 1 ? 's' : ''}`] : []),
+      ...(activePlans > 0 ? [`${activePlans} active plan${activePlans > 1 ? 's' : ''}`] : []),
+    ];
+  }
+
+  static async lookupPhone(phoneNo: string) {
+    const user = await prisma.user.findUnique({
+      where:  { phoneNo },
+      select: {
+        id: true, role: true, isDeleted: true, firstName: true, lastName: true, email: true, avatar: true,
+        wallet: { select: { balance: true } },
+      },
+    });
+    if (!user) return null;
+
+    const { wallet, ...account } = user;
+    return {
+      ...account,
+      walletBalance:      toRupees(wallet?.balance),
+      conversionBlockers: user.role === Role.CUSTOMER ? await UserService.getConversionBlockers(prisma, user.id) : [],
+    };
+  }
+
+  // Keeps the account (and so its bookings, addresses and wallet ledger) and
+  // switches its role. The wallet type must follow the role: payouts and
+  // transfers check it.
+  private static async convertCustomerTx(
+    tx: Prisma.TransactionClient,
+    customerId: string,
+    { firstName, lastName, phoneNo, email }: Pick<CreateProviderInput, 'firstName' | 'lastName' | 'phoneNo' | 'email'>,
+  ) {
+    const blockers = await UserService.getConversionBlockers(tx, customerId);
+    if (blockers.length > 0) {
+      throw new ApiError(409, `This customer can't be converted to a provider while they have ${blockers.join(' and ')}`);
+    }
+
+    // Guarded on role and phone, so a double submit or an edited number can't
+    // convert the wrong account.
+    const { count } = await tx.user.updateMany({
+      where: { id: customerId, phoneNo: phoneNo.trim(), role: Role.CUSTOMER, isDeleted: false },
+      data:  {
+        role:      Role.PROVIDER,
+        isActive:  true,
+        firstName: firstName.trim(),
+        lastName:  lastName.trim(),
+        ...(email?.trim() && { email: email.trim().toLowerCase() }),
+      },
+    });
+    if (count === 0) {
+      throw new ApiError(409, 'This phone number no longer belongs to that customer — check the number and try again');
+    }
+
+    await tx.wallet.updateMany({ where: { userId: customerId }, data: { walletType: WalletType.PROVIDER } });
+    return tx.user.findUniqueOrThrow({ where: { id: customerId } });
+  }
+
   static async createProvider({
     firstName,
     lastName,
@@ -465,6 +538,7 @@ export class UserService {
     providerTierId,
     imageBase64,
     imageMimeType,
+    convertCustomerId,
   }: CreateProviderInput) {
     if (!firstName?.trim() || !lastName?.trim()) {
       throw new ApiError(400, 'First and last name are required');
@@ -473,27 +547,29 @@ export class UserService {
       throw new ApiError(400, 'Phone number is required');
     }
 
-    await UserService.assertPhoneAvailable(phoneNo);
+    if (!convertCustomerId) await UserService.assertPhoneAvailable(phoneNo);
 
     if (email) {
       const existingEmail = await prisma.user.findFirst({ where: { email, isDeleted: false } });
-      if (existingEmail) throw new ApiError(409, 'Email already in use');
+      if (existingEmail && existingEmail.id !== convertCustomerId) throw new ApiError(409, 'Email already in use');
     }
 
     await assertValidProviderTierId(providerTierId);
     const groupIds = await DeviceTypeGroupService.resolveGroupIdsForDeviceTypes(Array.from(new Set(deviceTypes ?? [])));
 
     const provider = await prisma.$transaction(async (tx) => {
-      const created = await tx.user.create({
-        data: {
-          firstName: firstName.trim(),
-          lastName:  lastName.trim(),
-          phoneNo:   phoneNo.trim(),
-          email:     email?.trim().toLowerCase() || null,
-          role:      Role.PROVIDER,
-          isActive:  true,
-        },
-      });
+      const created = convertCustomerId
+        ? await UserService.convertCustomerTx(tx, convertCustomerId, { firstName, lastName, phoneNo, email })
+        : await tx.user.create({
+            data: {
+              firstName: firstName.trim(),
+              lastName:  lastName.trim(),
+              phoneNo:   phoneNo.trim(),
+              email:     email?.trim().toLowerCase() || null,
+              role:      Role.PROVIDER,
+              isActive:  true,
+            },
+          });
 
       const currentAddressId = UserService.hasAddressContent(currentAddress)
         ? (await tx.address.create({ data: UserService.addressWriteData(currentAddress!, created.id) })).id
@@ -519,15 +595,20 @@ export class UserService {
       return tx.user.findUniqueOrThrow({ where: { id: created.id }, select: PROVIDER_DETAIL_SELECT });
     });
 
+    // A converted customer can bring a wallet balance with them
+    const stats = convertCustomerId
+      ? (await UserService.computeProviderStatsBatch([provider.id])).get(provider.id) ?? EMPTY_STATS
+      : EMPTY_STATS;
+
     const avatarUrl = await UserService.resolveProviderImage(provider.id, imageBase64, imageMimeType);
-    if (!avatarUrl) return { ...flattenProviderDetail(provider), stats: EMPTY_STATS };
+    if (!avatarUrl) return { ...flattenProviderDetail(provider), stats };
 
     const updated = await prisma.user.update({
       where: { id: provider.id },
       data:  { avatar: avatarUrl },
       select: PROVIDER_DETAIL_SELECT,
     });
-    return { ...flattenProviderDetail(updated), stats: EMPTY_STATS };
+    return { ...flattenProviderDetail(updated), stats };
   }
 
   static async updateProvider({

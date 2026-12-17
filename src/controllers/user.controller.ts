@@ -6,7 +6,7 @@ import { AddressService } from '@/services/address.service';
 import { BankService } from '@/services/bank.service';
 import { RealtimeService } from '@/services/realtime.service';
 import { ApiResponse } from '@/utils/apiResponse';
-import { createAddressSchema, updateAddressSchema } from '@/utils/validators';
+import { createAddressSchema, isValidPhoneNo, updateAddressSchema } from '@/utils/validators';
 import type {
   UploadAvatarBody,
   UpdateProfileBody,
@@ -109,6 +109,20 @@ export class UserController {
     try {
       const provider = await UserService.getProviderById(req.params.id as string);
       return ApiResponse.success(res, 200, 'Provider fetched successfully', { provider });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async lookupPhone(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const { phoneNo } = req.query;
+      if (!isValidPhoneNo(phoneNo)) {
+        return ApiResponse.error(res, 400, 'Please enter a valid 10-digit phone number');
+      }
+
+      const account = await UserService.lookupPhone(phoneNo);
+      return ApiResponse.success(res, 200, 'Phone number checked successfully', { account });
     } catch (error) {
       next(error);
     }
