@@ -1,0 +1,22 @@
+id: G-01
+name: 9:00–17:00 — an on-duty provider gets the job even with the app closed
+description: |
+  During push hours, being on duty is enough. Ravi's app is closed; he still
+  gets the offer, as a push notification with the full-screen popup.
+tags: [push-hours]
+start: 2026-12-15 10:30
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    online: false
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: ravi
+      pushedTo: ravi

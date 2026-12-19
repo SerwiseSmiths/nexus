@@ -1,0 +1,28 @@
+id: C-06
+name: Provider bots — accept after 2 minutes
+description: |
+  Shows the autoRespond "bot" feature: Ravi answers every offer by himself,
+  2 minutes after it arrives, without explicit accept steps.
+tags: [offers, bots]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    autoRespond: { action: accept, afterMinutes: 2 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - advance: 1m
+  - expect:
+      complaint: c1
+      offeredTo: ravi
+  - advance: 1m
+  - expect:
+      - complaint: c1
+        assignedTo: ravi
+      - provider: ravi
+        accepted: 1

@@ -25,8 +25,8 @@ import {
   getAssignmentSettings,
   isWithinPushHours,
   latestPoolRelease,
+  eligibleFor,
   matchPool,
-  rankForComplaint,
   type PoolEntry,
   type RankedCandidate,
 } from '@/services/assignment-ranking.service';
@@ -532,12 +532,14 @@ export class ComplaintService {
 
     const round = await roundExclusionsFor(complaintId, complaint.assignmentRound);
     const excluded = Array.from(new Set([...excludeIds, ...round.excludeIds]));
-    const ranked = await AssignmentRankingService.rankCandidates(
+    const { ranked, busyCount } = await AssignmentRankingService.rankCandidatesWithBusy(
       complaint, excluded, new Date(), round.declinedBeforeIds,
     );
 
     if (ranked.length === 0) {
-      await ComplaintService.markWaiting(complaint, 'no-provider', excluded.length);
+      // Eligible providers who are only busy with another offer will free up
+      // on their own — no admin alert for that.
+      await ComplaintService.markWaiting(complaint, busyCount > 0 ? 'providers-busy' : 'no-provider', excluded.length);
       return false;
     }
 
@@ -636,14 +638,15 @@ export class ComplaintService {
     if (pool.length === 0) return { offered: 0, waiting: 0 };
 
     const snapshot = await AssignmentRankingService.loadProviderSnapshot(now);
-    const entries: PoolEntry[] = pool.map((complaint) => ({
+    const eligible = pool.map((complaint) => eligibleFor(
+      snapshot,
+      complaint,
+      splitRejections(complaint.rejections, complaint.assignmentRound),
+      settings.maxDistanceKm,
+    ));
+    const entries: PoolEntry[] = pool.map((complaint, index) => ({
       complaintId: complaint.id,
-      candidates:  rankForComplaint(
-        snapshot,
-        complaint,
-        splitRejections(complaint.rejections, complaint.assignmentRound),
-        settings.maxDistanceKm,
-      ),
+      candidates:  eligible[index].filter((c) => !c.busy),
     }));
     const matches = matchPool(entries);
 
@@ -666,7 +669,11 @@ export class ComplaintService {
         }
         waiting += 1;
         const excludedCount = complaint.rejections.filter((r) => r.round >= complaint.assignmentRound).length;
-        await ComplaintService.markWaiting(complaint, candidates.length === 0 ? 'no-provider' : 'providers-busy', excludedCount);
+        // Nobody eligible at all → 'no-provider' (alerts admins). Eligible
+        // providers exist but each holds an offer (from this pass or an
+        // earlier one) → 'providers-busy'.
+        const anyEligible = eligible[index].length > 0;
+        await ComplaintService.markWaiting(complaint, anyEligible ? 'providers-busy' : 'no-provider', excludedCount);
       } catch (err) {
         logger.error('[Complaint] pool dispatch failed for complaint', { complaintId: complaint.id, err });
       }

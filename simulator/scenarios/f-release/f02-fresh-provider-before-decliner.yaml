@@ -1,0 +1,32 @@
+id: F-02
+name: In the new round, someone who never declined goes before the decliner
+description: |
+  Ravi declined this job yesterday. Today Amit is also around. Ravi is nearer
+  and has less work, but he already said no once — so Amit is asked first.
+  Only when Amit also rejects does it go back to Ravi.
+tags: [release, rounds, ranking]
+start: 2026-12-16 09:30
+
+providers:
+  - name: ravi
+    location: { north: 2 }
+  - name: amit
+    location: { north: 12 }
+    history: { jobs: 3, daysWorked: 1 }
+
+complaints:
+  - name: c1
+    raisedAt: "2026-12-15 19:00"
+    declinedBy: [ravi]
+
+steps:
+  - advance: 1m
+  - expect:
+      complaint: c1
+      round: 2
+      offeredTo: amit
+  - reject: amit
+  - expect:
+      complaint: c1
+      offeredTo: ravi
+      offerOrder: [amit, ravi]

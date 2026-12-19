@@ -1,0 +1,36 @@
+id: C-01
+name: An unanswered offer moves to the next provider after 5 minutes
+description: |
+  Ravi gets the popup and doesn't answer. The offer lasts 5 minutes; the
+  every-minute sweep takes it back at the first run after that (minute 6) and
+  offers it to Amit. Ravi's missed-offer count goes to 1 but he stays on duty.
+tags: [offers, expiry, sweep]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 5 }
+  - name: amit
+    location: { north: 10 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: ravi
+  - advance: 5m
+  - note: "11:05 — the 5 minutes are up, but the sweep only acts on the next run"
+  - expect:
+      complaint: c1
+      offeredTo: ravi
+  - advance: 1m
+  - expect:
+      - complaint: c1
+        offeredTo: amit
+        offerOrder: [ravi, amit]
+      - provider: ravi
+        missedOffers: 1
+        onDuty: true

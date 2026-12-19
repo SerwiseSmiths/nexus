@@ -1,0 +1,22 @@
+id: B-02
+name: With equal workload, the nearest provider wins
+description: |
+  Both providers have no jobs yet and no open jobs, so the last tie-break —
+  distance to the customer — decides.
+tags: [ranking, distance]
+start: 2026-12-15 11:00
+
+providers:
+  - name: further
+    location: { north: 10 }
+  - name: nearer
+    location: { south: 4 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: nearer

@@ -1,0 +1,27 @@
+id: G-04
+name: A job raised at night goes out by push at 9:00
+description: |
+  Raised at 22:00 with nobody online, the complaint waits overnight. At 9:00
+  push hours begin, and Ravi (on duty, app closed) gets it as a push.
+tags: [push-hours, pool]
+start: 2026-12-15 22:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    online: false
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - advanceTo: "2026-12-16 08:59"
+  - expect:
+      complaint: c1
+      waiting: true
+  - advanceTo: "2026-12-16 09:00"
+  - expect:
+      complaint: c1
+      offeredTo: ravi
+      pushedTo: ravi

@@ -1,0 +1,31 @@
+id: E-01
+name: The pool is matched so both complaints get a provider
+description: |
+  Two waiting complaints, two free providers:
+  - A (older, at the centre) — both P1 (5 km) and P2 (10 km) can reach it; P1 is nearer.
+  - B (newer, 15 km north) — only P1 can reach it (P2 is 25 km away).
+  Oldest-first, one at a time, would give A to P1 and leave B with nobody.
+  The pool matching gives A to P2 and B to P1, so both are served.
+tags: [pool, matching]
+start: 2026-12-15 11:00
+
+providers:
+  - name: p1
+    location: { north: 5 }
+  - name: p2
+    location: { south: 10 }
+
+complaints:
+  - name: a
+    raisedAt: "-1h"
+  - name: b
+    raisedAt: "-30m"
+    location: { north: 15 }
+
+steps:
+  - advance: 1m
+  - expect:
+      - complaint: a
+        offeredTo: p2
+      - complaint: b
+        offeredTo: p1

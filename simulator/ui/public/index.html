@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Assignment Simulator · Serwise</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">◎</span>
+      <div>
+        <div class="title">Complaint Assignment Simulator</div>
+        <div class="subtitle" id="dbinfo">local virtual environment</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button class="btn" id="btn-new">＋ New case</button>
+      <button class="btn primary" id="btn-run-all">▶ Run all cases</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <input id="search" class="search" type="search" placeholder="Search cases — ID, name, tag…">
+      <div id="case-list" class="case-list"></div>
+    </aside>
+    <main id="main" class="main"></main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -150,6 +150,8 @@ export interface RankedCandidate {
   matchedBy:      'distance' | 'city' | 'no-location';
   /** Declined or ignored this complaint in an earlier round: still eligible, ranked after everyone else. */
   declinedBefore: boolean;
+  /** Holds another unanswered offer right now, so can't be offered this one yet (eligibleFor only). */
+  busy?:          boolean;
 }
 
 export interface RankingComplaint {
@@ -171,8 +173,11 @@ export function compareCandidates(a: RankedCandidate, b: RankedCandidate): numbe
   return a.providerId.localeCompare(b.providerId); // deterministic last resort
 }
 
-// An on-duty provider who can take an offer right now (under the open-job
-// cap, no unanswered offer), with the workload stats the ranking uses.
+// An on-duty provider under the open-job cap, with the workload stats the
+// ranking uses. `busy` = holds an unanswered offer, so they can't be offered
+// another one yet (§6 rule 7) — kept in the snapshot only so a complaint
+// waiting on them is told apart from one with nobody at all ("providers-busy"
+// vs "no-provider", which alerts admins).
 export interface ProviderSnapshotEntry {
   providerId:    string;
   skillGroupIds: Set<string>;
@@ -183,6 +188,7 @@ export interface ProviderSnapshotEntry {
   jobsPerDay:    number;
   openJobs:      number;
   lastJobAt:     Date | null;
+  busy:          boolean;
 }
 
 export interface CandidateFilter {
@@ -192,8 +198,20 @@ export interface CandidateFilter {
   declinedBeforeIds?: Iterable<string>;
 }
 
-// Eligible providers for one complaint, best first — pure, against a snapshot.
+// Providers who can be offered this complaint now, best first — pure,
+// against a snapshot. Busy providers (another unanswered offer) are left out.
 export function rankForComplaint(
+  snapshot: ProviderSnapshotEntry[],
+  complaint: RankingComplaint,
+  filter: CandidateFilter,
+  maxDistanceKm: number,
+): RankedCandidate[] {
+  return eligibleFor(snapshot, complaint, filter, maxDistanceKm).filter((c) => !c.busy);
+}
+
+// Every provider eligible for this complaint (skill, range, not declined this
+// round), best first, including busy ones flagged `busy: true`.
+export function eligibleFor(
   snapshot: ProviderSnapshotEntry[],
   complaint: RankingComplaint,
   filter: CandidateFilter,
@@ -242,6 +260,7 @@ export function rankForComplaint(
       distanceKm,
       matchedBy,
       declinedBefore: declinedBefore.has(provider.providerId),
+      busy:           provider.busy,
     });
   }
   return ranked.sort(compareCandidates);
@@ -302,8 +321,8 @@ export function matchPool(entries: PoolEntry[]): Map<string, RankedCandidate> {
 }
 
 export class AssignmentRankingService {
-  // Every on-duty provider who can take an offer right now, with workload
-  // stats. One grouped query per stat, not per provider. Outside the push
+  // Every on-duty provider under the open-job cap (busy ones flagged), with
+  // workload stats. One grouped query per stat, not per provider. Outside the push
   // hours, only providers with the app open (heartbeat within the online
   // window) count — the rest are offered when they next open the app.
   static async loadProviderSnapshot(now: Date = new Date()): Promise<ProviderSnapshotEntry[]> {
@@ -389,7 +408,6 @@ export class AssignmentRankingService {
     for (const provider of providers) {
       const open = openJobs.get(provider.id) ?? 0;
       if (open >= settings.maxOpenJobs) continue;
-      if ((pendingOffers.get(provider.id) ?? 0) > 0) continue;
 
       const home = provider.providerProfile?.currentAddress ?? null;
       const jobs = jobsInWindow.get(provider.id) ?? 0;
@@ -404,6 +422,7 @@ export class AssignmentRankingService {
         jobsPerDay:    jobs / daysWorked,
         openJobs:      open,
         lastJobAt:     lastJobAt.get(provider.id) ?? null,
+        busy:          (pendingOffers.get(provider.id) ?? 0) > 0,
       });
     }
     return snapshot;
@@ -418,5 +437,19 @@ export class AssignmentRankingService {
   ): Promise<RankedCandidate[]> {
     const snapshot = await AssignmentRankingService.loadProviderSnapshot(now);
     return rankForComplaint(snapshot, complaint, { excludeIds, declinedBeforeIds }, getAssignmentSettings().maxDistanceKm);
+  }
+
+  // Same, plus how many eligible providers are only held up by another
+  // unanswered offer — so an empty result can say "providers-busy" rather
+  // than "no-provider".
+  static async rankCandidatesWithBusy(
+    complaint: RankingComplaint,
+    excludeIds: string[],
+    now: Date = new Date(),
+    declinedBeforeIds: string[] = [],
+  ): Promise<{ ranked: RankedCandidate[]; busyCount: number }> {
+    const snapshot = await AssignmentRankingService.loadProviderSnapshot(now);
+    const all = eligibleFor(snapshot, complaint, { excludeIds, declinedBeforeIds }, getAssignmentSettings().maxDistanceKm);
+    return { ranked: all.filter((c) => !c.busy), busyCount: all.filter((c) => c.busy).length };
   }
 }

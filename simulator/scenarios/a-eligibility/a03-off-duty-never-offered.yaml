@@ -1,0 +1,23 @@
+id: A-03
+name: An off-duty provider is never offered a job
+description: |
+  The only nearby provider has switched OFF duty. The complaint must not go
+  to them — it waits in the pool and admins get one Telegram alert.
+tags: [eligibility, duty, waiting]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    onDuty: false
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      - complaint: c1
+        waiting: no-provider
+        neverOfferedTo: [ravi]
+      - telegramAlerts: 1

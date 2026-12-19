@@ -1,0 +1,13 @@
+{
+  // Type-checking only (`npx tsc -p simulator`). The simulator is run with
+  // ts-node (`yarn sim`) and is not part of the nexus build. The src/ files it
+  // imports are checked too, through its imports.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "noEmit": true,
+    "types": ["node", "jest"]
+  },
+  "include": ["./**/*.ts"],
+  "exclude": ["../node_modules", "../dist"]
+}

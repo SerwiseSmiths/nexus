@@ -2096,7 +2096,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@sinonjs/fake-timers@npm:^15.4.0":
+"@sinonjs/fake-timers@npm:15.4.0, @sinonjs/fake-timers@npm:^15.4.0":
   version: 15.4.0
   resolution: "@sinonjs/fake-timers@npm:15.4.0"
   dependencies:
@@ -7121,6 +7121,7 @@ __metadata:
     "@neondatabase/serverless": "npm:^1.1.0"
     "@prisma/adapter-neon": "npm:^6.19.3"
     "@prisma/client": "npm:^6.18.0"
+    "@sinonjs/fake-timers": "npm:15.4.0"
     "@supabase/supabase-js": "npm:^2.105.4"
     "@types/bcryptjs": "npm:^3.0.0"
     "@types/cookie-parser": "npm:^1.4.10"
@@ -7175,6 +7176,7 @@ __metadata:
     typescript: "npm:^6.0.2"
     winston: "npm:^3.19.0"
     ws: "npm:^8.21.3"
+    yaml: "npm:2.9.0"
     zod: "npm:^4.3.6"
   languageName: unknown
   linkType: soft
@@ -9541,7 +9543,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"yaml@npm:^2.8.2":
+"yaml@npm:2.9.0, yaml@npm:^2.8.2":
   version: 2.9.0
   resolution: "yaml@npm:2.9.0"
   bin:

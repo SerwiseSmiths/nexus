@@ -1,0 +1,83 @@
+id: H-01
+name: A full working day with five providers and ten complaints
+description: |
+  End-to-end day. Providers are bots with different habits:
+  - asha, bala — accept quickly; app closed (daytime push only)
+  - chirag — alternates accept / reject
+  - dev — nearest to everyone but ignores every popup (forgot to switch off)
+  - esha — accepts; keeps the app open into the evening
+  One complaint waits from last night; eight arrive through the day; one in
+  the evening. Expected: dev is switched off duty after 3 misses, every
+  complaint ends up accepted, and work is spread across the others. Run it
+  with `yarn sim H-01` to read the whole day.
+tags: [full-day, bots, pool, push-hours, missed-offers]
+start: 2026-12-15 08:45
+
+providers:
+  - name: asha
+    location: { east: 4 }
+    online: false
+    autoRespond: { action: accept, afterMinutes: 2 }
+  - name: bala
+    location: { west: 6 }
+    online: false
+    autoRespond: { action: accept, afterMinutes: 1 }
+  - name: chirag
+    location: { south: 5 }
+    online: false
+    autoRespond: { action: [accept, reject], afterMinutes: 3 }
+  - name: dev
+    location: { north: 1 }
+    online: false
+    autoRespond: ignore
+  - name: esha
+    location: { north: 8 }
+    online: true
+    autoRespond: { action: accept, afterMinutes: 2 }
+
+complaints:
+  - name: night1
+    raisedAt: "2026-12-14 23:10"
+  - name: m1
+  - name: m2
+  - name: m3
+  - name: m4
+    location: { south: 9 }
+  - name: m5
+  - name: m6
+    location: { east: 10 }
+  - name: m7
+  - name: m8
+  - name: eve1
+
+steps:
+  - note: "08:45 — only esha has the app open, so the overnight job goes to her before 9:00"
+  - advanceTo: "2026-12-15 09:00"
+  - advanceTo: "2026-12-15 09:30"
+  - raise: m1
+  - advanceTo: "2026-12-15 10:15"
+  - raise: m2
+  - advanceTo: "2026-12-15 10:40"
+  - raise: [m3, m4]
+  - advanceTo: "2026-12-15 11:30"
+  - raise: m5
+  - advanceTo: "2026-12-15 12:00"
+  - expect:
+      provider: dev
+      onDuty: false
+      missedOffers: 3
+  - raise: m6
+  - advanceTo: "2026-12-15 13:30"
+  - complete: night1
+  - raise: [m7, m8]
+  - advanceTo: "2026-12-15 15:00"
+  - note: "17:00 push hours end; only esha keeps the app open"
+  - advanceTo: "2026-12-15 19:30"
+  - raise: eve1
+  - advanceTo: "2026-12-15 20:00"
+  - expect:
+      - waitingCount: 0
+      - complaint: eve1
+        assignedTo: esha
+      - provider: dev
+        accepted: 0

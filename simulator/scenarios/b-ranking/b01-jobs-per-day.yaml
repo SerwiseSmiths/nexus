@@ -1,0 +1,25 @@
+id: B-01
+name: Fewest jobs per day worked wins, not fewest jobs in total
+description: |
+  Xavier did 2 jobs in the 1 day he worked (2.0 jobs/day). Yash did 3 jobs
+  over 3 days (1.0 jobs/day). Yash has done more jobs in total but works at a
+  slower pace, so Yash gets the next job — even though Xavier is nearer.
+tags: [ranking, fairness]
+start: 2026-12-15 11:00
+
+providers:
+  - name: xavier
+    location: { north: 5 }
+    history: { jobs: 2, daysWorked: 1 }
+  - name: yash
+    location: { north: 10 }
+    history: { jobs: 3, daysWorked: 3 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: yash

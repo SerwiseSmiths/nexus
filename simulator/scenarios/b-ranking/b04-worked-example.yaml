@@ -1,0 +1,51 @@
+id: B-04
+name: The design doc's ranking example (D → B → A → E → C)
+description: |
+  The five providers from docs/complaint-assignment-algorithm.md §5.2. Every
+  provider rejects, so the complaint walks down the whole ranking and the
+  order it was offered in is exactly the ranking:
+  - D first (1.5 jobs/day)
+  - A and B tie on 2.0 — B goes ahead with 0 open jobs vs A's 1
+  - E (2.33) before C (2.4)
+  After the last one rejects, nobody is left and it waits.
+tags: [ranking, reject]
+start: 2026-12-15 11:00
+
+providers:
+  - name: a
+    location: { north: 3 }
+    history: { jobs: 8, daysWorked: 4, lastJobHoursAgo: 48 }
+    openJobs: 1
+    autoRespond: reject
+  - name: b
+    location: { north: 8 }
+    history: { jobs: 6, daysWorked: 3, lastJobHoursAgo: 5 }
+    autoRespond: reject
+  - name: c
+    location: { north: 2 }
+    history: { jobs: 12, daysWorked: 5, lastJobHoursAgo: 24 }
+    autoRespond: reject
+  - name: d
+    location: { north: 12 }
+    history: { jobs: 3, daysWorked: 2, lastJobHoursAgo: 3 }
+    openJobs: 2
+    autoRespond: reject
+  - name: e
+    location: { north: 5 }
+    history: { jobs: 14, daysWorked: 6, lastJobHoursAgo: 6 }
+    openJobs: 3
+    autoRespond: reject
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: d
+  - advance: 10m
+  - expect:
+      complaint: c1
+      offerOrder: [d, b, a, e, c]
+      waiting: no-provider

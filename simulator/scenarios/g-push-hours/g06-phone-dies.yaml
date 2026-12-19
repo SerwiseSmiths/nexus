@@ -1,0 +1,26 @@
+id: G-06
+name: After 17:00 — a phone that dies counts as offline within 150 seconds
+description: |
+  Ravi's phone battery dies, so radix never sends "offline" — the heartbeats
+  just stop. nexus treats him as online for up to 150 seconds after the last
+  heartbeat, then offline. A job raised 5 minutes later isn't offered to him.
+tags: [push-hours, online]
+start: 2026-12-15 19:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    online: true
+
+complaints:
+  - name: c1
+
+steps:
+  - appKilled: ravi
+  - advance: 5m
+  - raise: c1
+  - expect:
+      - provider: ravi
+        online: false
+      - complaint: c1
+        waiting: no-provider

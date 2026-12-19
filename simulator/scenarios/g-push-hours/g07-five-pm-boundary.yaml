@@ -1,0 +1,34 @@
+id: G-07
+name: The 17:00 boundary — 16:59 goes by push, 17:00 needs the app open
+description: |
+  Ravi's app is closed all afternoon. A job at 16:59 still reaches him by
+  push. He accepts it. A second job at 17:00 is after push hours, so with the
+  app closed he isn't offered it — it waits until he opens the app.
+tags: [push-hours, boundary]
+start: 2026-12-15 16:59
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    online: false
+
+complaints:
+  - name: c1
+  - name: c2
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: ravi
+      pushedTo: ravi
+  - accept: ravi
+  - advance: 1m
+  - raise: c2
+  - expect:
+      complaint: c2
+      waiting: no-provider
+  - appOpen: ravi
+  - expect:
+      complaint: c2
+      offeredTo: ravi

@@ -1,0 +1,24 @@
+id: A-04
+name: A provider with 4 open jobs is skipped
+description: |
+  The nearest provider already has 4 accepted, unfinished jobs (the limit).
+  The job goes to the next provider even though they are further away.
+tags: [eligibility, workload]
+start: 2026-12-15 11:00
+
+providers:
+  - name: busy
+    location: { north: 2 }
+    openJobs: 4
+  - name: free
+    location: { north: 10 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: free
+      neverOfferedTo: [busy]

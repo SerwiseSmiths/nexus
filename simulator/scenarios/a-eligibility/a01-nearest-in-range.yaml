@@ -1,0 +1,24 @@
+id: A-01
+name: Only providers within 15 km are offered the job
+description: |
+  A customer raises an AC complaint. One provider lives 40 km away, one 10 km
+  away. Only the one within the 15 km limit may be offered the job.
+tags: [eligibility, distance]
+start: 2026-12-15 11:00
+
+providers:
+  - name: far
+    location: { north: 40 }
+  - name: near
+    location: { north: 10 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: near
+      neverOfferedTo: [far]
+      pushedTo: near

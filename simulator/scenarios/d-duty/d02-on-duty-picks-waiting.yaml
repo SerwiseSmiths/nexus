@@ -1,0 +1,27 @@
+id: D-02
+name: Switching ON duty immediately offers a waiting job
+description: |
+  Nobody is on duty when the complaint comes in, so it waits. The moment Ravi
+  switches ON duty he gets the popup — no need to wait for the sweep.
+tags: [duty, pool, waiting]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    onDuty: false
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      waiting: no-provider
+  - advance: 20m
+  - dutyOn: ravi
+  - expect:
+      complaint: c1
+      offeredTo: ravi
+      pushedTo: ravi

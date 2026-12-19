@@ -1,0 +1,32 @@
+id: A-05
+name: A provider holds only one unanswered offer at a time
+description: |
+  Two complaints arrive together and there is one provider. They get the
+  first popup only; the second complaint waits ("providers busy", no admin
+  alert). Once they accept the first, the next sweep offers them the second.
+tags: [eligibility, pool]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+
+complaints:
+  - name: c1
+  - name: c2
+
+steps:
+  - raise: [c1, c2]
+  - expect:
+      - complaint: c1
+        offeredTo: ravi
+      - complaint: c2
+        waiting: providers-busy
+      - telegramAlerts: 0
+  - accept: ravi
+  - advance: 1m
+  - expect:
+      - complaint: c1
+        assignedTo: ravi
+      - complaint: c2
+        offeredTo: ravi

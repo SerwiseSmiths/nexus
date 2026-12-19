@@ -1,0 +1,29 @@
+id: F-01
+name: A job declined yesterday is offered again at the 9:00 release
+description: |
+  Ravi declined this complaint last evening and he is the only provider
+  nearby, so it sat in the pool all night. At 9:00 the daily release starts
+  round 2: Ravi may be offered it again.
+tags: [release, rounds, pool]
+start: 2026-12-16 08:50
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+
+complaints:
+  - name: c1
+    raisedAt: "2026-12-15 19:00"
+    declinedBy: [ravi]
+
+steps:
+  - advance: 2m
+  - expect:
+      complaint: c1
+      waiting: no-provider
+      round: 1
+  - advanceTo: "2026-12-16 09:00"
+  - expect:
+      complaint: c1
+      round: 2
+      offeredTo: ravi

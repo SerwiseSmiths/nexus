@@ -1,0 +1,30 @@
+id: E-04
+name: Finishing a job frees a slot and the waiting job goes out
+description: |
+  Ravi has 3 open jobs and accepts a 4th — he's at the limit, so the next
+  complaint waits. When he completes one job, the next sweep offers it to him.
+tags: [pool, workload]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    openJobs: 3
+
+complaints:
+  - name: c1
+  - name: c2
+
+steps:
+  - raise: c1
+  - accept: ravi
+  - raise: c2
+  - expect:
+      complaint: c2
+      waiting: no-provider
+  - advance: 30m
+  - complete: c1
+  - advance: 1m
+  - expect:
+      complaint: c2
+      offeredTo: ravi

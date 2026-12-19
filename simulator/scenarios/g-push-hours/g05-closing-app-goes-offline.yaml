@@ -1,0 +1,26 @@
+id: G-05
+name: After 17:00 — closing the app takes the provider offline at once
+description: |
+  Ravi had the app open in the evening, then puts it in the background (radix
+  sends an "offline" heartbeat). A job raised a minute later is not offered to
+  him.
+tags: [push-hours, online]
+start: 2026-12-15 19:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    online: true
+
+complaints:
+  - name: c1
+
+steps:
+  - appClose: ravi
+  - advance: 1m
+  - raise: c1
+  - expect:
+      - provider: ravi
+        online: false
+      - complaint: c1
+        waiting: no-provider

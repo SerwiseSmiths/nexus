@@ -1,0 +1,41 @@
+id: C-02
+name: Three ignored offers in a row switch a provider off duty
+description: |
+  Sleepy forgot to switch off and ignores every popup. Each ignored offer
+  counts as a miss; after the 3rd in a row nexus switches him off duty and
+  pushes "You are now off duty". Each complaint he ignored waits (he can't be
+  offered the same complaint again today).
+tags: [offers, expiry, duty, missed-offers]
+start: 2026-12-15 11:00
+
+providers:
+  - name: sleepy
+    location: { north: 3 }
+    autoRespond: ignore
+
+complaints:
+  - name: c1
+  - name: c2
+  - name: c3
+
+steps:
+  - raise: c1
+  - advance: 6m
+  - expect:
+      provider: sleepy
+      missedOffers: 1
+      onDuty: true
+  - raise: c2
+  - advance: 6m
+  - expect:
+      provider: sleepy
+      missedOffers: 2
+  - raise: c3
+  - advance: 6m
+  - expect:
+      - provider: sleepy
+        missedOffers: 3
+        onDuty: false
+      - complaint: c3
+        waiting: no-provider
+      - waitingCount: 3
