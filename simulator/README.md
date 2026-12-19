@@ -77,6 +77,31 @@ Then open **http://localhost:4600** in your browser.
 
 Each case link can be bookmarked or shared (`http://localhost:4600/#case=c-offers/c01-offer-expires.yaml`). The GUI only listens on your own machine and uses the same local `nexus_sim` database as the command line.
 
+## 3a. The shared online copy (for testers)
+
+**https://assignment-simulator.vercel.app**: the same GUI hosted on Vercel, so testers need no setup. The browser asks for a password: any user name, plus the team password, which the nexus owner has (`nexus/.env.sim.hosted`, `SIM_UI_PASSWORD`).
+
+Differences from the local one:
+- **Read-only.** You can open, run, build and edit cases, but **💾 Save** becomes **⬇ Download .yaml**. To keep a case, a developer adds the downloaded file to `simulator/scenarios/z-team/` and redeploys.
+- **One run at a time for everyone.** All testers share one simulator database (`nexus_sim`, separate from dev and prod, wiped on every run). If several people press Run together, the runs queue for a moment each.
+- Nothing is sent to real people: no pushes, no Telegram, no realtime. Same as locally.
+
+**Redeploying** after cases or simulator code change (developers, from `nexus/`, with the Vercel CLI logged in to the `devops-serwises-projects` team):
+```
+node simulator/deploy/build.mjs
+cd .sim-deploy && npx vercel deploy --prod --yes --scope devops-serwises-projects
+```
+After a `prisma/schema.prisma` change, also sync the simulator database's tables first, using the URL in `.env.sim.hosted`:
+```
+DATABASE_URL=<SIM_DATABASE_URL> DIRECT_URL=<SIM_DATABASE_URL> npx prisma db push --skip-generate --accept-data-loss
+```
+
+How it's built:
+- `simulator/deploy/build.mjs` bundles `simulator/ui/vercel.ts` and the nexus code it needs into one function, with esbuild.
+- The function runs in region `sin1`, next to the Neon database.
+- Vercel project: `assignment-simulator`. Env: `SIM_DATABASE_URL`, `SIM_UI_PASSWORD`.
+- The simulator refuses any remote database whose name doesn't contain `sim`.
+
 ## 3b. Command line
 
 | Command | What it does |

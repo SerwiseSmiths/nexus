@@ -177,7 +177,11 @@ export interface LoadedScenario {
   scenario: Scenario;
 }
 
-export const SCENARIO_DIR = path.resolve(__dirname, 'scenarios');
+// SIM_SCENARIO_DIR overrides it for the hosted (bundled) GUI, where
+// __dirname is the bundle's folder rather than simulator/.
+export function scenarioDir(): string {
+  return process.env.SIM_SCENARIO_DIR ?? path.resolve(__dirname, 'scenarios');
+}
 
 export function loadScenarioFile(file: string): LoadedScenario {
   const raw = parseYaml(fs.readFileSync(file, 'utf8'));
@@ -192,7 +196,7 @@ export function loadScenarioFile(file: string): LoadedScenario {
 }
 
 // Every *.yaml / *.yml under simulator/scenarios (recursively), sorted by path.
-export function listScenarioFiles(dir: string = SCENARIO_DIR): string[] {
+export function listScenarioFiles(dir: string = scenarioDir()): string[] {
   const out: string[] = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
@@ -217,5 +221,5 @@ export function findScenarioFiles(query: string): string[] {
     }
   });
   if (byId.length) return byId;
-  return all.filter((f) => path.relative(SCENARIO_DIR, f).toLowerCase().replace(/\\/g, '/').includes(q));
+  return all.filter((f) => path.relative(scenarioDir(), f).toLowerCase().replace(/\\/g, '/').includes(q));
 }

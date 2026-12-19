@@ -43,3 +43,5 @@ Thumbs.db
 
 # Simulator Markdown reports (yarn sim --md)
 simulator/reports/
+# Hosted simulator build output (node simulator/deploy/build.mjs)
+.sim-deploy/

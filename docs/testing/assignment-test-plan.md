@@ -70,8 +70,8 @@ A case is a short YAML file: the people, what happens, and what you expect. A wh
 
 ### 3.2 How QA uses it
 
-1. **Setup (once):** follow §2 of the simulator README (local Postgres plus `nexus/.env.sim`).
-2. **Open the GUI:** `yarn sim:ui`, then http://localhost:4600. Press **▶ Run all cases**; all 41 must pass. (Command line instead: `yarn sim`.)
+1. **Open it:** https://assignment-simulator.vercel.app (team password from the nexus owner). No setup needed. Developers can also run it locally (`yarn sim:ui`, §2 of the simulator README), which can save cases straight into the repo.
+2. **Press ▶ Run all cases.** All 41 must pass.
 3. **Watch a few cases play out on the map** to get a feel for the rules: B-04, E-01, F-05, G-07, H-01.
 4. **Add your own cases** for situations you care about. Ideas to start with:
    - two complaints at the edge of 15 km;
@@ -79,7 +79,7 @@ A case is a short YAML file: the people, what happens, and what you expect. A wh
    - a provider who switches off at 16:58;
    - a busy morning with more jobs than providers.
 
-   In the GUI: **＋ New case**, fill in the forms, **▶ Run this case**, then **💾 Save**. New cases go to `simulator/scenarios/z-team/` with IDs `Z-01`, `Z-02`, and so on.
+   In the GUI: **＋ New case**, fill in the forms, then **▶ Run this case**. Online, **⬇ Download .yaml** and send the file to a developer, who adds it to `simulator/scenarios/z-team/` (IDs `Z-01`, `Z-02`, …). Locally, **💾 Save** does that directly.
 5. **For every case, decide the expected result *before* running it**, from the rules in the design doc. If the simulator disagrees, decide with the product owner which one is right:
    - the rule is wrong → it's a design change;
    - the code is wrong → it's a bug. Attach the `--md` report.

@@ -17,7 +17,9 @@ export interface SimDb {
   dbName: string;
 }
 
-export function prepareSimEnv(options: { push: boolean; debug?: boolean }): SimDb {
+// `allowRemote` is only for the hosted GUI (SIM_HOSTED): a dedicated remote
+// database whose name contains "sim" (never "test", never dev/prod).
+export function prepareSimEnv(options: { push: boolean; debug?: boolean; allowRemote?: boolean }): SimDb {
   const envSim = path.join(ROOT, '.env.sim');
   if (fs.existsSync(envSim)) {
     const parsed = dotenv.parse(fs.readFileSync(envSim));
@@ -31,7 +33,8 @@ export function prepareSimEnv(options: { push: boolean; debug?: boolean }): SimD
     throw new Error('SIM_DATABASE_URL is not a valid URL');
   }
   const dbName = parsedUrl.pathname.replace(/^\//, '');
-  if (!['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsedUrl.hostname) || !/(sim|test)/i.test(dbName)) {
+  const isLocal = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsedUrl.hostname);
+  if (isLocal ? !/(sim|test)/i.test(dbName) : !(options.allowRemote && /sim/i.test(dbName))) {
     throw new Error(`Refusing to run: the simulator wipes its database, so it must be a LOCAL database whose name contains "sim" or "test" (got ${parsedUrl.hostname}/${dbName}).`);
   }
   process.env.DATABASE_URL = url;

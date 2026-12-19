@@ -152,6 +152,8 @@ const state = {
   placing: null,        // { kind: 'providers'|'complaints', i }
   errors: [],
   yamlText: '',
+  readOnly: false,      // shared (hosted) copy: no saving, download instead
+  runAllProgress: '',
 };
 
 // ── Builder model <-> YAML-shaped case ──────────────────────────────────────
@@ -560,15 +562,44 @@ async function runAll() {
   Object.assign(state, { mode: 'runall', runAll: null, file: null, dirty: false });
   renderSidebar();
   renderMain();
+  // One request per case (not one long request), so the shared copy stays
+  // within hosting time limits and shows progress.
+  const results = [];
+  const cases = state.scenarios.filter((s) => !s.errors);
+  for (const [n, s] of cases.entries()) {
+    state.runAllProgress = `${n + 1} / ${cases.length} — ${s.id || ''} ${s.name}`;
+    renderMain();
+    try {
+      const data = await api('/api/scenario?file=' + encodeURIComponent(s.file));
+      const r = await api('/api/run', { yaml: data.yaml, file: s.file });
+      results.push({ file: s.file, id: r.id, name: r.name, passed: r.passed, checks: r.checks, failures: r.failures });
+      s.last = { passed: r.passed, checks: r.checks };
+    } catch (err) {
+      results.push({ file: s.file, id: s.id, name: s.name, passed: false, checks: 0, failures: [err.message] });
+      s.last = { passed: false, checks: 0 };
+    }
+    renderSidebar();
+    if (state.mode !== 'runall') return; // user opened something else
+  }
+  state.runAll = results;
+  renderMain();
+}
+async function downloadCase(fromYaml) {
   try {
-    state.runAll = await api('/api/run-all', {});
-    await loadScenarios();
+    const yaml = fromYaml ? $('#yaml-text').value : (await api('/api/stringify', { scenario: toRaw(state.doc) })).yaml;
+    const name = (state.file ? state.file.split('/').pop()
+      : `${(state.doc.id + '-' + state.doc.name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'new-case'}.yaml`);
+    const a = el('a', { href: URL.createObjectURL(new Blob([yaml], { type: 'text/yaml' })), download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    toast(`Downloaded ${name} — add it to nexus/simulator/scenarios/z-team/ in the repo to keep it`);
   } catch (err) {
     toast(err.message, true);
   }
-  renderMain();
 }
 async function saveCase(fromYaml) {
+  if (state.readOnly) return downloadCase(fromYaml);
   let file = state.file;
   const existing = !!file;
   if (!file) {
@@ -685,7 +716,7 @@ function welcomeView() {
 function runAllView() {
   const card = el('div', { class: 'card' }, el('h3', {}, 'All cases'));
   if (!state.runAll) {
-    card.append(el('p', {}, el('span', { class: 'spinner' }), '  Running every case… (about 10–20 seconds)'));
+    card.append(el('p', {}, el('span', { class: 'spinner' }), '  Running every case… ', el('b', {}, state.runAllProgress)));
     return card;
   }
   const failed = state.runAll.filter((r) => !r.passed).length;
@@ -710,7 +741,9 @@ function caseHeader() {
       el('div', { class: 'tags' }, d.tags.split(',').map((t) => t.trim()).filter(Boolean).map((t) => el('span', { class: 'tag' }, t)))),
     el('div', { class: 'head-actions' },
       el('button', { class: 'btn primary', onclick: runCurrent, disabled: state.busy }, state.busy ? 'Running…' : '▶ Run'),
-      el('button', { class: 'btn', onclick: () => saveCase(false), disabled: !state.dirty && !!state.file }, '💾 Save')));
+      state.readOnly
+        ? el('button', { class: 'btn', onclick: () => downloadCase(false) }, '⬇ Download .yaml')
+        : el('button', { class: 'btn', onclick: () => saveCase(false), disabled: !state.dirty && !!state.file }, '💾 Save')));
 }
 function tabs() {
   const t = (id, label) => el('div', {
@@ -1057,7 +1090,7 @@ function buildView() {
   const view = el('div', {},
     el('div', { class: 'build-grid' }, el('div', {}, basics, settings, providers, complaints, steps), side),
     el('div', { class: 'footer-actions' },
-      el('button', { class: 'btn', onclick: () => saveCase(false) }, '💾 Save'),
+      el('button', { class: 'btn', onclick: () => saveCase(false) }, state.readOnly ? '⬇ Download .yaml' : '💾 Save'),
       el('button', { class: 'btn primary', onclick: runCurrent }, '▶ Run this case')));
   setTimeout(refreshSide, 0);
   return view;
@@ -1102,7 +1135,7 @@ function yamlView() {
           toast(err.message, true);
         }
       } }, '⇦ Load into builder'),
-      el('button', { class: 'btn', onclick: () => saveCase(true) }, '💾 Save YAML'),
+      el('button', { class: 'btn', onclick: () => saveCase(true) }, state.readOnly ? '⬇ Download .yaml' : '💾 Save YAML'),
       el('button', { class: 'btn primary', onclick: async () => {
         try {
           const r = await api('/api/parse', { yaml: $('#yaml-text').value });
@@ -1130,7 +1163,10 @@ document.addEventListener('keydown', (e) => {
 (async () => {
   try {
     const info = await api('/api/info');
-    $('#dbinfo').textContent = `local virtual environment · database ${info.db}`;
+    state.readOnly = !!info.readOnly;
+    $('#dbinfo').textContent = info.hosted
+      ? `shared test environment · runs one at a time · nothing is sent to real users`
+      : `local virtual environment · database ${info.db}`;
     await loadScenarios();
   } catch (err) {
     toast('Cannot reach the simulator server: ' + err.message, true);
