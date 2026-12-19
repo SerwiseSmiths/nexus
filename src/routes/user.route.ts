@@ -400,6 +400,8 @@ router.post('/customers', auth, authorize([Role.ADMIN]), UserController.createCu
  *               lastName:  { type: string }
  *               phoneNo:   { type: string }
  *               email:     { type: string }
+ *               imageBase64:   { type: string, description: New profile picture }
+ *               imageMimeType: { type: string, example: image/jpeg }
  *     responses:
  *       200: { description: Customer updated successfully }
  */

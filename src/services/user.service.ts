@@ -807,7 +807,9 @@ export class UserService {
     return { ...customer, addresses, walletBalance };
   }
 
-  static async updateCustomer({ customerId, firstName, lastName, phoneNo, email }: UpdateCustomerInput) {
+  static async updateCustomer({
+    customerId, firstName, lastName, phoneNo, email, imageBase64, imageMimeType,
+  }: UpdateCustomerInput) {
     const customer = await prisma.user.findFirst({
       where: { id: customerId, role: Role.CUSTOMER, isDeleted: false },
     });
@@ -822,9 +824,18 @@ export class UserService {
       if (existingEmail) throw new ApiError(409, 'Email already in use');
     }
 
+    let avatar: string | undefined;
+    if (imageBase64) {
+      if (!imageMimeType || !['image/jpeg', 'image/png', 'image/webp'].includes(imageMimeType)) {
+        throw new ApiError(400, 'Profile picture must be a JPG, PNG or WebP image');
+      }
+      avatar = await UploadService.uploadAvatar(imageBase64, imageMimeType, customerId);
+    }
+
     return prisma.user.update({
       where: { id: customerId },
       data: {
+        ...(avatar && { avatar }),
         ...(firstName !== undefined && { firstName: firstName.trim() }),
         ...(lastName !== undefined && { lastName: lastName.trim() }),
         ...(phoneNo !== undefined && { phoneNo: phoneNo.trim() }),

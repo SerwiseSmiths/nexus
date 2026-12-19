@@ -113,6 +113,8 @@ export interface UpdateCustomerBody {
   lastName?: string;
   phoneNo?: string;
   email?: string;
+  imageBase64?: string;
+  imageMimeType?: string;
 }
 
 export interface UpdateCustomerInput extends UpdateCustomerBody {
