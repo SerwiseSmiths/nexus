@@ -1,6 +1,7 @@
 import { ComplaintStage, WorkHistoryEvent, Prisma, Role } from '@prisma/client';
 import prisma from '@/services/prisma.service';
 import { RealtimeService } from '@/services/realtime.service';
+import { AddressService } from '@/services/address.service';
 import { ApiError } from '@/utils/apiResponse';
 import { logger } from '@/utils/logger';
 import { describeZodError } from '@/utils/zodError';
@@ -119,7 +120,7 @@ export class DeviceService {
     return device;
   }
 
-  static async updateDevice({ deviceId, userId, imageUrl, metadata }: UpdateDeviceInput) {
+  static async updateDevice({ deviceId, userId, imageUrl, metadata, addressId }: UpdateDeviceInput) {
     const device = await prisma.device.findFirst({
       where: { id: deviceId, userId, isDeleted: false },
     });
@@ -135,12 +136,69 @@ export class DeviceService {
       validatedMeta = result.data as Record<string, unknown>;
     }
 
+    if (addressId !== undefined && addressId !== device.addressId) {
+      await DeviceService.setAddress(deviceId, userId, addressId);
+    }
+
     return prisma.device.update({
       where: { id: deviceId },
       data: {
         ...(imageUrl !== undefined && { imageUrl }),
         ...(validatedMeta !== undefined && { metadata: validatedMeta as Prisma.InputJsonValue }),
       },
+    });
+  }
+
+  /**
+   * Places one device at another of its owner's active addresses — e.g. a
+   * device saved without an address, or a single appliance moved between two
+   * homes. Refused (409) while a job is open on the device. Moving from an
+   * address writes a RELOCATED history entry. Several devices at once, with
+   * the old address archived, is AddressService.moveHouse.
+   */
+  static async setAddress(deviceId: string, ownerId: string, addressId: string) {
+    if (!addressId) throw new ApiError(400, 'addressId is required');
+
+    return prisma.$transaction(async (tx) => {
+      await AddressService.lockAddress(tx, addressId);
+
+      const device = await tx.device.findFirst({
+        where:   { id: deviceId, userId: ownerId, isDeleted: false },
+        include: { address: { select: { houseNo: true, societyName: true } } },
+      });
+      if (!device) throw new ApiError(404, 'Device not found');
+
+      const to = await tx.address.findFirst({ where: { id: addressId, userId: ownerId, isDeleted: false } });
+      if (!to) throw new ApiError(404, 'Address not found');
+      if (device.addressId === addressId) return device;
+
+      const openJob = await tx.complaintDevice.findFirst({
+        where: {
+          deviceId,
+          complaint: { isDeleted: false, stage: { notIn: [ComplaintStage.COMPLETED, ComplaintStage.REJECTED] } },
+        },
+        select: { complaintId: true },
+      });
+      if (openJob) {
+        throw new ApiError(409, 'This device has a service request in progress. Finish or cancel it before moving the device.');
+      }
+
+      const line = (a: { houseNo: string; societyName: string }) =>
+        [a.houseNo, a.societyName].map((s) => s.trim()).filter(Boolean).join(', ');
+      await tx.deviceWorkHistory.create({
+        data: {
+          deviceId,
+          event:     WorkHistoryEvent.RELOCATED,
+          eventDate: new Date(),
+          notes:     device.address ? `Moved from ${line(device.address)} to ${line(to)}` : `Placed at ${line(to)}`,
+        },
+      });
+
+      return tx.device.update({
+        where:   { id: deviceId },
+        data:    { addressId },
+        include: { address: { select: { id: true, title: true, houseNo: true, societyName: true, city: true, state: true } } },
+      });
     });
   }
 

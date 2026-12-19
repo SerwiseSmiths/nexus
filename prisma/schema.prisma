@@ -31,6 +31,7 @@ enum WorkHistoryEvent {
   INSPECTION
   UNINSTALLED
   FILTER_CHANGE
+  RELOCATED // moved to another of the owner's addresses (AddressService.moveHouse / DeviceService.setAddress)
 }
 
 // ─── Complaint Enums ──────────────────────────────────────────────────────────
@@ -399,7 +400,9 @@ model Address {
   // isDeleted is the "not active" flag: every booking/payment check filters
   // on it. archivedAt/archiveReason say why it stopped being active, so a
   // customer's previous addresses (MOVED/ARCHIVED) can be told apart from
-  // ones they deleted. Both null on rows archived before 2026-12-19.
+  // ones they deleted. Rows archived before 2026-12-19 were labelled by
+  // migration 20261219150000: ARCHIVED if they ever had a complaint, else
+  // DELETED.
   isDeleted          Boolean          @default(false)
   archivedAt         DateTime?
   archiveReason      AddressArchiveReason?

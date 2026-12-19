@@ -1,4 +1,4 @@
-import { AddressArchiveReason, ComplaintStage, Prisma } from "@prisma/client";
+import { AddressArchiveReason, ComplaintStage, PaymentOrderStatus, Prisma, WorkHistoryEvent } from "@prisma/client";
 import prisma from "./prisma.service";
 import { ApiError } from "@/utils/apiResponse";
 import { withSerializableRetry } from "@/utils/serializableRetry";
@@ -30,13 +30,32 @@ const OPEN_COMPLAINT: Prisma.ComplaintWhereInput = {
   stage: { notIn: [ComplaintStage.COMPLETED, ComplaintStage.REJECTED] },
 };
 
+// A booking paid for online creates its ticket only when the payment webhook
+// arrives. While a booking for an address was started this recently and isn't
+// settled, the address can't be archived — the ticket would otherwise land on
+// a home the customer has left. Older unsettled orders are abandoned
+// checkouts; a late payment for one still gets its ticket (see
+// ComplaintService.createComplaint's allowArchivedAddress).
+const BOOKING_PAYMENT_HOLD_MINUTES = 30;
+
 // Reasons a customer sees among their previous addresses. DELETED (their own
-// delete) and null (archived before reasons existed) stay hidden from them.
+// delete) stays hidden from them.
 const PREVIOUS_REASONS = [AddressArchiveReason.MOVED, AddressArchiveReason.ARCHIVED];
 
 type Db = Prisma.TransactionClient | typeof prisma;
 
+const addressLine = (a: { houseNo: string; societyName: string }) =>
+  [a.houseNo, a.societyName].map((s) => s.trim()).filter(Boolean).join(", ");
+
 export class AddressService {
+  /** Row-locks an address until the transaction ends. Booking, archive and move
+   *  all take this lock before checking the address, so a booking can't land
+   *  on an address being archived at the same instant (and an archive can't
+   *  miss a booking that is being created). */
+  static async lockAddress(tx: Prisma.TransactionClient, addressId: string): Promise<void> {
+    await tx.$queryRaw`SELECT "id" FROM "Address" WHERE "id" = ${addressId} FOR UPDATE`;
+  }
+
   static async create(userId: string, data: CreateAddressInput) {
     return prisma.address.create({
       data: { userId, ...data },
@@ -86,22 +105,20 @@ export class AddressService {
     userId: string,
     reason: AddressArchiveReason = AddressArchiveReason.DELETED,
   ) {
-    const address = await prisma.address.findFirst({
-      where: { id, userId, isDeleted: false },
+    return prisma.$transaction(async (tx) => {
+      await AddressService.lockAddress(tx, id);
+      const address = await tx.address.findFirst({
+        where: { id, userId, isDeleted: false },
+      });
+      if (!address) return null;
+
+      await AddressService.assertCanArchive(tx, id);
+
+      return tx.address.update({
+        where: { id },
+        data: { isDeleted: true, archivedAt: new Date(), archiveReason: reason },
+      });
     });
-
-    if (!address) return null;
-
-    await AddressService.assertCanArchive(prisma, id);
-
-    // Guarded on isDeleted so a concurrent archive/move can't overwrite its reason.
-    const { count } = await prisma.address.updateMany({
-      where: { id, isDeleted: false },
-      data: { isDeleted: true, archivedAt: new Date(), archiveReason: reason },
-    });
-    if (count === 0) throw new ApiError(409, "This address changed in the meantime. Refresh and try again.");
-
-    return prisma.address.findUniqueOrThrow({ where: { id } });
   }
 
   /** Makes an archived address active again. Devices are not moved back.
@@ -149,6 +166,10 @@ export class AddressService {
     }
 
     return withSerializableRetry(() => prisma.$transaction(async (tx) => {
+      // Same lock order as booking/archive; both rows, in a fixed order so two
+      // moves between the same pair of addresses can't deadlock.
+      for (const id of [fromAddressId, toAddressId].sort()) await AddressService.lockAddress(tx, id);
+
       // The old address may already be archived (devices left behind by an
       // earlier archive can still be moved out of it).
       const from = await tx.address.findFirst({ where: { id: fromAddressId, userId } });
@@ -164,9 +185,17 @@ export class AddressService {
       const atFromIds = new Set(atFrom.map((d) => d.id));
 
       let deviceIds: string[];
+      let unassignedIds = new Set<string>();
       if (input.deviceIds) {
         deviceIds = [...new Set(input.deviceIds)];
-        const notHere = deviceIds.filter((id) => !atFromIds.has(id));
+        // Devices saved without an address can be placed at the new home in
+        // the same move.
+        const unassigned = await tx.device.findMany({
+          where: { userId, addressId: null, isDeleted: false, id: { in: deviceIds } },
+          select: { id: true },
+        });
+        unassignedIds = new Set(unassigned.map((d) => d.id));
+        const notHere = deviceIds.filter((id) => !atFromIds.has(id) && !unassignedIds.has(id));
         if (notHere.length > 0) {
           throw new ApiError(400, "Some devices are not at this address", { deviceIds: notHere });
         }
@@ -198,12 +227,30 @@ export class AddressService {
         // Guarded on the address we read, so a device moved or deleted
         // meanwhile fails the whole move instead of being silently skipped.
         const moved = await tx.device.updateMany({
-          where: { id: { in: deviceIds }, userId, addressId: fromAddressId, isDeleted: false },
+          where: {
+            id: { in: deviceIds },
+            userId,
+            isDeleted: false,
+            OR: [{ addressId: fromAddressId }, { id: { in: [...unassignedIds] }, addressId: null }],
+          },
           data: { addressId: toAddressId },
         });
         if (moved.count !== deviceIds.length) {
           throw new ApiError(409, "Your devices changed in the meantime. Refresh and try again.");
         }
+
+        // Each device's own service history records the move.
+        const now = new Date();
+        await tx.deviceWorkHistory.createMany({
+          data: deviceIds.map((deviceId) => ({
+            deviceId,
+            event: WorkHistoryEvent.RELOCATED,
+            eventDate: now,
+            notes: unassignedIds.has(deviceId)
+              ? `Placed at ${addressLine(to)}`
+              : `Moved from ${addressLine(from)} to ${addressLine(to)}`,
+          })),
+        });
       }
 
       if (archive) {
@@ -245,12 +292,22 @@ export class AddressService {
     });
   }
 
-  // An address can't be archived while a job is open there, or while it is a
-  // provider's current/Aadhaar address (those are their KYC details, edited
-  // from the provider profile instead).
+  // An address can't be archived while a job is open there, while a booking
+  // for it is being paid for, or while it is a provider's current/Aadhaar
+  // address (those are their KYC details, edited from the provider profile
+  // instead).
   private static async assertCanArchive(db: Db, addressId: string) {
-    const [openJobs, providerSlot] = await Promise.all([
+    const [openJobs, pendingBookings, providerSlot] = await Promise.all([
       db.complaint.count({ where: { addressId, ...OPEN_COMPLAINT } }),
+      db.paymentOrder.count({
+        where: {
+          purpose: "complaint_payment",
+          status: { in: [PaymentOrderStatus.PENDING, PaymentOrderStatus.PROCESSING] },
+          isDeleted: false,
+          createdAt: { gte: new Date(Date.now() - BOOKING_PAYMENT_HOLD_MINUTES * 60 * 1000) },
+          meta: { path: ["addressId"], equals: addressId },
+        },
+      }),
       db.providerProfile.findFirst({
         where: { OR: [{ currentAddressId: addressId }, { aadharAddressId: addressId }] },
         select: { id: true },
@@ -258,6 +315,9 @@ export class AddressService {
     ]);
     if (openJobs > 0) {
       throw new ApiError(409, "This address has a service request in progress. Finish or cancel it before removing the address.");
+    }
+    if (pendingBookings > 0) {
+      throw new ApiError(409, "A booking for this address is being paid for. Try again in a few minutes.");
     }
     if (providerSlot) {
       throw new ApiError(400, "This is a provider's profile address. Change it from the provider profile instead.");

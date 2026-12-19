@@ -366,9 +366,11 @@ src/tests/dbHelpers.ts                  — resetAllTestTables, extended for Quo
 
 ## 14. Change Log
 
+- **2026-12-19** — Address rules on complaint creation and reopen (see `device.md` change log, same date): both lock the address row before checking it; reopen returns 409 `ADDRESS_ARCHIVED` for an archived address; a paid booking whose address was archived during payment is still created, flagged in its notes.
+
 - **2026-12-19** — Closed complaints keep their address (migration `20261219120000_address_archive_transfer`):
   - New `Complaint.addressSnapshot` (Json). When a complaint's stage becomes `COMPLETED` or `REJECTED`, the `Complaint_freeze_address` database trigger copies the address fields into it, once. A trigger rather than service code because five paths close a complaint (cancel via `PATCH /:id/stage`, quote rejected, zero-amount quote approved, advance `PAYMENT → COMPLETED`, payment settlement).
-  - On read, the Prisma query extension in `prisma.service.ts` puts the frozen values into the complaint's `address` object (same shape, same `id`), so editing an address no longer rewrites finished jobs. Open complaints still follow edits. Only top-level complaint queries are covered; a complaint nested inside another model's query shows the live address.
+  - On read, the Prisma query extension in `prisma.service.ts` puts the frozen values into the complaint's `address` object (same shape, same `id`), so editing an address no longer rewrites finished jobs. Open complaints still follow edits. Since the 2026-12-19 gaps fix this also covers complaints nested inside any other model's query.
   - The migration backfills every already-closed complaint with the address as it is today; earlier edits can't be recovered.
   - **Test DB:** `nexus_test` is built with `prisma db push`, which skips triggers. Install the trigger there once with the "Frozen address" part of the migration SQL (`prisma db execute`), or `address-snapshot.test.ts` fails.
 

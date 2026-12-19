@@ -19,6 +19,7 @@ import { WalletService } from '@/services/wallet.service';
 import { RazorpayQrService } from '@/services/razorpay-qr.service';
 import { StrapiService } from '@/services/strapi.service';
 import { DeviceTypeGroupService } from '@/services/device-type-group.service';
+import { AddressService } from '@/services/address.service';
 import {
   AssignmentRankingService,
   getAssignmentSettings,
@@ -418,18 +419,16 @@ export class ComplaintService {
   // complaint. Actual Device rows don't need to exist yet; requestedDevices
   // records what was asked for until a provider identifies real units
   // on-site (see linkDevice).
-  static async createComplaint({
-    userId,
-    title,
-    notes,
-    addressId,
-    requestedDevices,
-  }: CreateComplaintInput): Promise<ComplaintWithRelations[]> {
-    const address = await prisma.address.findFirst({
-      where: { id: addressId, userId, isDeleted: false },
-    });
-    if (!address) throw new ApiError(404, 'Address not found');
-
+  static async createComplaint(
+    { userId, title, notes, addressId, requestedDevices }: CreateComplaintInput,
+    options: {
+      // Only for a booking already paid for (PaymentService): the address was
+      // active when the customer paid, so a ticket is still created if they
+      // archived it since — the money must never be taken without a booking.
+      // The ticket's notes flag it for admins (they reach Telegram too).
+      allowArchivedAddress?: boolean;
+    } = {},
+  ): Promise<ComplaintWithRelations[]> {
     // Resolve every requested device to its group up front — throw before
     // creating anything if any deviceKey is unknown (same all-or-nothing
     // principle as the old per-device-id validation).
@@ -444,23 +443,42 @@ export class ComplaintService {
       byGroup.set(group.id, existing);
     }
 
-    // All-or-nothing: every complaint in the batch commits together.
-    const complaints = await prisma.$transaction(
-      Array.from(byGroup.entries()).map(([groupId, items]) =>
-        prisma.complaint.create({
+    // All-or-nothing: every complaint in the batch commits together. The
+    // address row is locked first (same lock as archive/move), so the address
+    // can't be archived between this check and the insert.
+    const complaints = await prisma.$transaction(async (tx) => {
+      await AddressService.lockAddress(tx, addressId);
+      const address = await tx.address.findFirst({ where: { id: addressId, userId } });
+      if (!address || (address.isDeleted && !options.allowArchivedAddress)) {
+        throw new ApiError(404, 'Address not found');
+      }
+
+      let ticketNotes = notes ?? null;
+      if (address.isDeleted) {
+        logger.warn('[Complaint] Paid booking created on an archived address', { userId, addressId });
+        ticketNotes = [
+          '⚠ Booked for an address the customer removed before payment completed. Confirm the address with them before visiting.',
+          ticketNotes,
+        ].filter(Boolean).join('\n');
+      }
+
+      const created: ComplaintWithRelations[] = [];
+      for (const [groupId, items] of byGroup.entries()) {
+        created.push(await tx.complaint.create({
           data: {
             userId,
             title,
-            notes:     notes ?? null,
+            notes:     ticketNotes,
             addressId,
             groupId,
             requestedDevices: items as unknown as Prisma.InputJsonValue,
             stage:     ComplaintStage.ENTRANCE,
           },
           include: COMPLAINT_INCLUDE,
-        }),
-      ),
-    );
+        }));
+      }
+      return created;
+    });
 
     // Side effects only fire once the whole batch is durably committed.
     for (const complaint of complaints) {
@@ -1985,29 +2003,39 @@ export class ComplaintService {
     }
 
     const ownerId = asAdmin ? original.userId : userId;
+    const targetAddressId = addressId ?? original.addressId;
 
-    // A new address must belong to the complaint's customer (same rule as
-    // createComplaint) — otherwise a job could be dispatched to someone else's
-    // address, or to a deleted one.
-    if (addressId && addressId !== original.addressId) {
-      const address = await prisma.address.findFirst({
-        where: { id: addressId, userId: ownerId, isDeleted: false },
-      });
+    // The address must be one of the customer's active addresses (same rule
+    // and lock as createComplaint) — otherwise a job could be dispatched to
+    // someone else's address, or to a home the customer has moved out of.
+    let newComplaint = await prisma.$transaction(async (tx) => {
+      await AddressService.lockAddress(tx, targetAddressId);
+      const address = await tx.address.findFirst({ where: { id: targetAddressId, userId: ownerId } });
       if (!address) throw new ApiError(404, 'Address not found');
-    }
+      if (address.isDeleted) {
+        // Distinct code so clients can ask for the new address and retry.
+        throw new ApiError(
+          409,
+          addressId
+            ? 'This address is no longer active. Choose another address.'
+            : 'The original address is no longer active. Choose the address for this visit.',
+          { code: 'ADDRESS_ARCHIVED' },
+        );
+      }
 
-    let newComplaint = await prisma.complaint.create({
-      data: {
-        userId:    ownerId,
-        title:     title ?? original.title,
-        notes:     notes ?? null,
-        addressId: addressId ?? original.addressId,
-        groupId:   original.groupId,
-        requestedDevices: original.requestedDevices ?? Prisma.JsonNull,
-        stage:     ComplaintStage.ENTRANCE,
-        parentId:  complaintId,
-      },
-      include: COMPLAINT_INCLUDE,
+      return tx.complaint.create({
+        data: {
+          userId:    ownerId,
+          title:     title ?? original.title,
+          notes:     notes ?? null,
+          addressId: targetAddressId,
+          groupId:   original.groupId,
+          requestedDevices: original.requestedDevices ?? Prisma.JsonNull,
+          stage:     ComplaintStage.ENTRANCE,
+          parentId:  complaintId,
+        },
+        include: COMPLAINT_INCLUDE,
+      });
     });
 
     // Carry over whichever physical devices were already identified on the

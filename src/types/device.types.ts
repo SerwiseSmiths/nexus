@@ -181,6 +181,13 @@ export interface AddDeviceBody {
 export interface UpdateDeviceBody {
   imageUrl?: string;
   metadata?: Record<string, unknown>;
+  /** Move the device to another of the owner's active addresses. */
+  addressId?: string;
+}
+
+/** Admin: PATCH /device/customer/:userId/:deviceId/address */
+export interface SetDeviceAddressBody {
+  addressId?: string;
 }
 
 export interface AddWorkHistoryBody {
@@ -205,6 +212,7 @@ export interface UpdateDeviceInput {
   userId:    string;
   imageUrl?: string;
   metadata?: Record<string, unknown>;
+  addressId?: string;
 }
 
 export interface AddWorkHistoryInput {

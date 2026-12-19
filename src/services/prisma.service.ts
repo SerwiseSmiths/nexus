@@ -20,12 +20,10 @@ const ADDRESS_SNAPSHOT_FIELDS = [
 // A closed complaint shows its address as it was when the job closed, not as
 // the customer later edited it. The frozen values replace the live ones in the
 // same `address` object, so every API response keeps its shape and no client
-// changes. Only applies to complaint rows that carry both `address` and
-// `addressSnapshot` (any `include`, or a `select` that names both); complaints
-// nested inside another model's query are not touched.
-function showFrozenAddress(row: unknown): void {
-  if (!row || typeof row !== 'object') return;
-  const complaint = row as { address?: unknown; addressSnapshot?: unknown };
+// changes. Applies to every complaint row in any query's result — top level or
+// nested inside another model's include — that carries both `address` and
+// `addressSnapshot` (only Complaint has addressSnapshot).
+function showFrozenAddress(complaint: { address?: unknown; addressSnapshot?: unknown }): void {
   const { address, addressSnapshot } = complaint;
   if (!address || typeof address !== 'object') return;
   if (!addressSnapshot || typeof addressSnapshot !== 'object' || Array.isArray(addressSnapshot)) return;
@@ -39,16 +37,35 @@ function showFrozenAddress(row: unknown): void {
   complaint.address = shown;
 }
 
+// Walks a query result (plain objects and arrays only — Dates, Decimals and
+// Buffers are skipped) and applies showFrozenAddress to every complaint row.
+// Depth-capped: Prisma results are never deeper than the include tree.
+function showFrozenAddresses(value: unknown, depth = 0): void {
+  if (depth > 8 || !value || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (const item of value) showFrozenAddresses(item, depth + 1);
+    return;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return;
+
+  const row = value as Record<string, unknown>;
+  if ('addressSnapshot' in row && 'address' in row) showFrozenAddress(row);
+  for (const key in row) {
+    if (key === 'addressSnapshot') continue;
+    showFrozenAddresses(row[key], depth + 1);
+  }
+}
+
 function withFrozenAddresses(client: PrismaClient): PrismaClient {
   // $extends returns a differently-typed client with the same runtime API;
   // the cast keeps every caller typed against the plain PrismaClient.
   return client.$extends({
     query: {
-      complaint: {
+      $allModels: {
         async $allOperations({ args, query }) {
           const result = await query(args);
-          if (Array.isArray(result)) result.forEach(showFrozenAddress);
-          else showFrozenAddress(result);
+          showFrozenAddresses(result);
           return result;
         },
       },

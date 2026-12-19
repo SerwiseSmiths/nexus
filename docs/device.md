@@ -139,8 +139,6 @@ Reuses the auth module's test infra (`nexus/docs/authentication.md` §9) — sam
 - [ ] **International/non-slug device types** — adding a new device type still means hand-writing a new Zod schema and registering it in `DEVICE_META_VALIDATORS`; there's no generic/dynamic metadata schema, which is fine at 5 types but will get repetitive well before 20.
 
 ### 7.2 Advanced
-- [ ] **Archive vs. new booking race.** Archiving checks for open jobs, but `createComplaint` checks the address outside any transaction, so a booking made at the same instant as an archive/move could land on the just-archived address. Narrow window; close it by making complaint creation re-check the address inside a serializable transaction if it ever shows up.
-- [ ] **No device-level history of moves.** A device's own work history doesn't record that it moved; the `AddressTransfer` rows are the only record.
 - [ ] **`Complaint.deviceId` isn't verified against `Complaint.userId`.** If a complaint can reference a device belonging to a *different* user than the complaint's own customer, that's a data-integrity hole one level up from this module. Worth a dedicated look whenever the complaint module gets its own audit pass (see `authentication.md`'s style of audit for the template).
 - [ ] **`assertProviderCanAccessCustomer`'s "ever served" rule may be too permissive long-term.** It doesn't check complaint stage/recency — a provider who serviced a customer once, years ago, and was later reassigned elsewhere still passes. If the product ever wants "currently assigned" instead of "ever assigned," this is the one function to change (§3).
 - [ ] **No audit trail for provider-added devices.** `addDeviceForCustomer` accepts `providerId` into its input but the `Device` row has no column recording which provider added it on the customer's behalf — if support/abuse investigation ever needs "who added this device," that data doesn't exist today.
@@ -166,6 +164,16 @@ src/tests/{dbHelpers,authHelpers,apiClient}.ts — shared test infra (extended f
 ---
 
 ## 9. Change Log
+
+- **2026-12-19** — Address module gaps closed (migration `20261219150000_address_gaps`):
+  - **Paid bookings:** archive/delete/move return 409 while a `complaint_payment` order for the address was started in the last 30 minutes and isn't settled. A booking paid later than that still gets its ticket on the archived address (`createComplaint(…, { allowArchivedAddress: true })`, used only by `PaymentService.fulfillComplaintPayment`), with a ⚠ line at the top of the ticket notes (also in the Telegram alert).
+  - **Booking vs archive race:** `createComplaint`, `reopenComplaint`, archive, move and `DeviceService.setAddress` all take `AddressService.lockAddress` (`SELECT … FOR UPDATE` on the address row) before checking it.
+  - **Reopen:** refused with 409 and `data.code = "ADDRESS_ARCHIVED"` when the address is archived; clients ask for the new address and retry with `addressId`.
+  - **Device address:** `PATCH /device/:id` accepts `addressId`; admin `PATCH /device/customer/:userId/:deviceId/address`. 409 while a job is open on the device. Move house also accepts devices that have no address.
+  - **History:** new `WorkHistoryEvent.RELOCATED`, written per device by move house and by `setAddress` ("Moved from A to B" / "Placed at B").
+  - **Saved address everywhere:** the Prisma query extension now applies the frozen address to complaints nested in any model's result, not just top-level complaint queries.
+  - **Old archived addresses** (no reason) labelled by the migration: ARCHIVED if they ever had a complaint, else DELETED; `archivedAt` = their last update.
+  - Tests in `src/tests/user/address-gaps.test.ts`.
 
 - **2026-12-19** — Address archive + move house (same customer only), `AddressService` in `address.service.ts`:
   - Customer: `GET /me/addresses/previous` (archived as `MOVED`/`ARCHIVED`), `GET /me/addresses/transfers`, `PATCH /me/addresses/:id/archive`, `PATCH /me/addresses/:id/restore` (previous addresses only, not `DELETED`), `POST /me/addresses/:id/move`. Admin: `POST /user/customers/:id/addresses/:addressId/move`, `GET /user/customers/:id/address-transfers`; admin restore works for any reason.
