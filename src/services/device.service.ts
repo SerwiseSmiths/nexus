@@ -48,12 +48,26 @@ export class DeviceService {
     }
   }
 
+  // A device may only be placed at one of its owner's own active addresses —
+  // otherwise any addressId (another customer's, or an archived one) was
+  // stored as-is and the device showed up at someone else's home.
+  private static async assertAddressBelongsTo(addressId: string | undefined, userId: string) {
+    if (!addressId) return;
+    const address = await prisma.address.findFirst({
+      where:  { id: addressId, userId, isDeleted: false },
+      select: { id: true },
+    });
+    if (!address) throw new ApiError(404, 'Address not found');
+  }
+
   static async addDevice({ userId, addressId, deviceKey, imageUrl, metadata }: AddDeviceInput) {
     const validator = DEVICE_META_VALIDATORS[deviceKey];
     if (!validator) throw new ApiError(400, `Unknown device key: ${deviceKey}`);
 
     const result = validator.safeParse(metadata);
     if (!result.success) throw new ApiError(400, describeZodError(result.error), result.error.issues);
+
+    await DeviceService.assertAddressBelongsTo(addressId, userId);
 
     const device = await prisma.device.create({
       data: {
@@ -222,6 +236,8 @@ export class DeviceService {
 
     const result = validator.safeParse(metadata);
     if (!result.success) throw new ApiError(400, describeZodError(result.error), result.error.issues);
+
+    await DeviceService.assertAddressBelongsTo(addressId, targetUserId);
 
     const device = await prisma.device.create({
       data: {

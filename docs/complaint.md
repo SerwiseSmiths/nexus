@@ -366,6 +366,12 @@ src/tests/dbHelpers.ts                  — resetAllTestTables, extended for Quo
 
 ## 14. Change Log
 
+- **2026-12-19** — Closed complaints keep their address (migration `20261219120000_address_archive_transfer`):
+  - New `Complaint.addressSnapshot` (Json). When a complaint's stage becomes `COMPLETED` or `REJECTED`, the `Complaint_freeze_address` database trigger copies the address fields into it, once. A trigger rather than service code because five paths close a complaint (cancel via `PATCH /:id/stage`, quote rejected, zero-amount quote approved, advance `PAYMENT → COMPLETED`, payment settlement).
+  - On read, the Prisma query extension in `prisma.service.ts` puts the frozen values into the complaint's `address` object (same shape, same `id`), so editing an address no longer rewrites finished jobs. Open complaints still follow edits. Only top-level complaint queries are covered; a complaint nested inside another model's query shows the live address.
+  - The migration backfills every already-closed complaint with the address as it is today; earlier edits can't be recovered.
+  - **Test DB:** `nexus_test` is built with `prisma db push`, which skips triggers. Install the trigger there once with the "Frozen address" part of the migration SQL (`prisma db execute`), or `address-snapshot.test.ts` fails.
+
 - **2026-12-14** — Lifecycle review fixes (complaint.service.ts, strapi.service.ts):
   - `PATCH /:id/stage` now only cancels (→ `REJECTED`), plus ADMIN's `ENTRANCE → QR_VALIDATED` QR skip. Every other forward step must go through its own endpoint — it used to allow `PAYMENT → COMPLETED` with no settlement (no cash offset, open UPI QRs still payable), `APPROVAL → IN_PROGRESS` without the customer's approval, and `ESTIMATION → APPROVAL` with no quote (stuck). Write is guarded on the read stage (409).
   - `linkDevice` refuses COMPLETED/REJECTED complaints and no longer writes back the stage it read (that could revert a just-settled job to PAYMENT and let it be settled twice). `QR_VALIDATED → ESTIMATION` is a guarded write and now logs `STAGE_CHANGED`.

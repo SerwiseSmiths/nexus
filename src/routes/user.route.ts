@@ -487,6 +487,7 @@ router.patch('/customers/:id/addresses/:addressId', auth, authorize([Role.ADMIN]
  *     responses:
  *       200: { description: Address archived successfully }
  *       404: { description: Address not found }
+ *       409: { description: A service request is in progress at this address }
  */
 router.patch('/customers/:id/addresses/:addressId/archive', auth, authorize([Role.ADMIN]), UserController.archiveCustomerAddress);
 
@@ -512,5 +513,66 @@ router.patch('/customers/:id/addresses/:addressId/archive', auth, authorize([Rol
  *       404: { description: Address not found }
  */
 router.patch('/customers/:id/addresses/:addressId/restore', auth, authorize([Role.ADMIN]), UserController.restoreCustomerAddress);
+
+/**
+ * @swagger
+ * /user/customers/{id}/addresses/{addressId}/move:
+ *   post:
+ *     summary: Move house for a customer (ADMIN)
+ *     description: >
+ *       Moves the customer's devices from addressId to another of their active addresses, in one
+ *       transaction, and archives addressId as MOVED unless archiveOld is false. Complaints are not moved.
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *       - in: path
+ *         name: addressId
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [toAddressId]
+ *             properties:
+ *               toAddressId: { type: string }
+ *               deviceIds:
+ *                 type: array
+ *                 items: { type: string }
+ *                 description: Devices to move. Omit to move every active device at addressId.
+ *               archiveOld: { type: boolean, default: true }
+ *               note: { type: string, maxLength: 500 }
+ *     responses:
+ *       200: { description: "Moved successfully: { transfer, fromAddress, toAddress }" }
+ *       400: { description: Same address, a device not at this address, or nothing to move }
+ *       404: { description: Address or new address not found }
+ *       409: { description: A service request is in progress at this address or on a selected device }
+ */
+router.post('/customers/:id/addresses/:addressId/move', auth, authorize([Role.ADMIN]), UserController.moveCustomerAddress);
+
+/**
+ * @swagger
+ * /user/customers/{id}/address-transfers:
+ *   get:
+ *     summary: A customer's move-house history (ADMIN)
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Moves fetched successfully }
+ */
+router.get('/customers/:id/address-transfers', auth, authorize([Role.ADMIN]), UserController.getCustomerAddressTransfers);
 
 export default router;

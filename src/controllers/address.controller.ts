@@ -3,7 +3,8 @@ import { AuthRequest } from "../middlewares/auth.middleware";
 import { AddressService } from "../services/address.service";
 import { autocompleteAddress, placeDetails, reverseGeocodeAddress } from "../services/geocode.service";
 import { ApiResponse } from "../utils/apiResponse";
-import { createAddressSchema, latitudeSchema, longitudeSchema, updateAddressSchema } from "@/utils/validators";
+import { AddressArchiveReason } from "@prisma/client";
+import { createAddressSchema, latitudeSchema, longitudeSchema, moveAddressSchema, updateAddressSchema } from "@/utils/validators";
 
 export class AddressController {
   static async reverseGeocode(req: Request, res: Response, next: NextFunction) {
@@ -102,6 +103,73 @@ export class AddressController {
         return ApiResponse.error(res, 404, "Address not found");
       }
       return ApiResponse.success(res, 200, "Address updated successfully", { address });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** The customer's old homes (archived as MOVED or ARCHIVED). */
+  static async getPrevious(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const addresses = await AddressService.getPreviousByUser(req.user!.id);
+      return ApiResponse.success(res, 200, "Previous addresses fetched successfully", { addresses });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async archive(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const address = await AddressService.delete(req.params.id as string, req.user!.id, AddressArchiveReason.ARCHIVED);
+      if (!address) {
+        return ApiResponse.error(res, 404, "Address not found");
+      }
+      return ApiResponse.success(res, 200, "Address archived successfully", { address });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async restore(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const address = await AddressService.restore(req.params.id as string, req.user!.id);
+      if (!address) {
+        return ApiResponse.error(res, 404, "Address not found");
+      }
+      return ApiResponse.success(res, 200, "Address restored successfully", { address });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** Move house: devices from the address in the URL to toAddressId. */
+  static async move(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const parsed = moveAddressSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return ApiResponse.error(res, 400, parsed.error.issues[0].message);
+      }
+
+      const result = await AddressService.moveHouse({
+        userId:        req.user!.id,
+        fromAddressId: req.params.id as string,
+        toAddressId:   parsed.data.toAddressId,
+        deviceIds:     parsed.data.deviceIds,
+        archiveOld:    parsed.data.archiveOld ?? true,
+        note:          parsed.data.note,
+        actorId:       req.user!.id,
+        actorRole:     req.user!.role,
+      });
+      return ApiResponse.success(res, 200, "Moved successfully", result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getTransfers(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const transfers = await AddressService.getTransfersByUser(req.user!.id);
+      return ApiResponse.success(res, 200, "Moves fetched successfully", { transfers });
     } catch (error) {
       next(error);
     }

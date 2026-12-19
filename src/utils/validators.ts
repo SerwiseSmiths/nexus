@@ -35,6 +35,14 @@ export const createAddressSchema = z.object({
 
 export const updateAddressSchema = createAddressSchema.partial();
 
+/** Move house: devices from the address in the URL to toAddressId (same customer). */
+export const moveAddressSchema = z.object({
+  toAddressId: z.string({ error: 'toAddressId is required' }).min(1, 'toAddressId is required'),
+  deviceIds: z.array(z.string().min(1)).max(200).optional(),
+  archiveOld: z.boolean().optional(),
+  note: z.string().trim().max(500, 'Note must be 500 characters or fewer').optional(),
+});
+
 // 10 plain digits, no country code/spaces/punctuation — matches the format already
 // assumed everywhere else (TEST_PHONES, HanuOTP normalization). Deliberately not
 // restricted to the [6-9] Indian mobile prefix range: TEST_PHONES includes

@@ -139,6 +139,8 @@ Reuses the auth module's test infra (`nexus/docs/authentication.md` §9) — sam
 - [ ] **International/non-slug device types** — adding a new device type still means hand-writing a new Zod schema and registering it in `DEVICE_META_VALIDATORS`; there's no generic/dynamic metadata schema, which is fine at 5 types but will get repetitive well before 20.
 
 ### 7.2 Advanced
+- [ ] **Archive vs. new booking race.** Archiving checks for open jobs, but `createComplaint` checks the address outside any transaction, so a booking made at the same instant as an archive/move could land on the just-archived address. Narrow window; close it by making complaint creation re-check the address inside a serializable transaction if it ever shows up.
+- [ ] **No device-level history of moves.** A device's own work history doesn't record that it moved; the `AddressTransfer` rows are the only record.
 - [ ] **`Complaint.deviceId` isn't verified against `Complaint.userId`.** If a complaint can reference a device belonging to a *different* user than the complaint's own customer, that's a data-integrity hole one level up from this module. Worth a dedicated look whenever the complaint module gets its own audit pass (see `authentication.md`'s style of audit for the template).
 - [ ] **`assertProviderCanAccessCustomer`'s "ever served" rule may be too permissive long-term.** It doesn't check complaint stage/recency — a provider who serviced a customer once, years ago, and was later reassigned elsewhere still passes. If the product ever wants "currently assigned" instead of "ever assigned," this is the one function to change (§3).
 - [ ] **No audit trail for provider-added devices.** `addDeviceForCustomer` accepts `providerId` into its input but the `Device` row has no column recording which provider added it on the customer's behalf — if support/abuse investigation ever needs "who added this device," that data doesn't exist today.
@@ -164,5 +166,13 @@ src/tests/{dbHelpers,authHelpers,apiClient}.ts — shared test infra (extended f
 ---
 
 ## 9. Change Log
+
+- **2026-12-19** — Address archive + move house (same customer only), `AddressService` in `address.service.ts`:
+  - Customer: `GET /me/addresses/previous` (archived as `MOVED`/`ARCHIVED`), `GET /me/addresses/transfers`, `PATCH /me/addresses/:id/archive`, `PATCH /me/addresses/:id/restore` (previous addresses only, not `DELETED`), `POST /me/addresses/:id/move`. Admin: `POST /user/customers/:id/addresses/:addressId/move`, `GET /user/customers/:id/address-transfers`; admin restore works for any reason.
+  - Move: body `{ toAddressId, deviceIds?, archiveOld = true, note? }`. Moves the given devices (default: every active device at the old address) and archives the old address as `MOVED`, writing one append-only `AddressTransfer` row, all in one serializable transaction. Devices left at an already-archived address can still be moved out. Complaints are never moved.
+  - 409 when a job is open at the address being archived/deleted/moved out of, or on a selected device; 400 for a provider's profile address. **This also applies to the existing `DELETE /me/addresses/:id` and admin archive**, which used to succeed.
+  - Tests in `src/tests/user/address-move.test.ts`.
+
+- **2026-12-19** — `addDevice` and `addDeviceForCustomer` now check that `addressId` is one of the device owner's own active addresses (404 `Address not found` otherwise). Before, any id was stored as-is, including another customer's or an archived address. Tests in `device-address.test.ts`.
 
 - **2026-09-07** — Initial hardening pass: fixed the provider-customer authorization gap (`assertProviderCanAccessCustomer`, §3), fixed `purchaseDate` silently accepting unparseable dates (§4), curated validation error messages away from raw Zod issue arrays (§4), added the missing `GET /device-types` test coverage, extended shared test infra to support multi-module test runs, wrote this doc.

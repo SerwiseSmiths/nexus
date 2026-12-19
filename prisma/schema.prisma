@@ -189,6 +189,7 @@ model User {
   providerProfile      ProviderProfile?
   refreshTokens        RefreshToken[]
   addresses            Address[]        @relation("UserAddresses")
+  addressTransfers     AddressTransfer[]
   devices              Device[]
   // Complaint relations
   complaintsAsCustomer Complaint[]      @relation("CustomerComplaints")
@@ -393,11 +394,53 @@ model Address {
   directionNote      String?
   complaints         Complaint[]
   devices            Device[]
+  transfersOut       AddressTransfer[] @relation("AddressTransferFrom")
+  transfersIn        AddressTransfer[] @relation("AddressTransferTo")
+  // isDeleted is the "not active" flag: every booking/payment check filters
+  // on it. archivedAt/archiveReason say why it stopped being active, so a
+  // customer's previous addresses (MOVED/ARCHIVED) can be told apart from
+  // ones they deleted. Both null on rows archived before 2026-12-19.
   isDeleted          Boolean          @default(false)
+  archivedAt         DateTime?
+  archiveReason      AddressArchiveReason?
   createdAt          DateTime         @default(now())
   updatedAt          DateTime         @updatedAt
 
   @@index([userId, isDeleted])
+}
+
+enum AddressArchiveReason {
+  MOVED     // customer moved house; devices went to another address
+  ARCHIVED  // set aside by the customer or an admin, still listed as a previous address
+  DELETED   // removed by the customer; hidden from them, kept for history
+}
+
+// One "move house": a customer's devices moved from one of their addresses to
+// another. Same customer only — fromAddress and toAddress both belong to
+// userId. Complaints are never moved; they stay on the address they were
+// raised at.
+//
+// Append-only like ComplaintLog: no isDeleted/updatedAt, and the
+// forbid_update_append_only trigger rejects any UPDATE.
+model AddressTransfer {
+  id            String   @id @default(uuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id])
+  fromAddressId String
+  fromAddress   Address  @relation("AddressTransferFrom", fields: [fromAddressId], references: [id])
+  toAddressId   String
+  toAddress     Address  @relation("AddressTransferTo", fields: [toAddressId], references: [id])
+  deviceIds     String[]
+  // Who did it: a User id, or "watchtower-admin" (not a foreign key, same
+  // convention as ComplaintLog.actorId).
+  actorId       String
+  actorRole     Role
+  note          String?
+  createdAt     DateTime @default(now())
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([fromAddressId])
+  @@index([toAddressId])
 }
 
 model Device {
@@ -444,6 +487,13 @@ model Complaint {
   userId     String
   providerId String?
   addressId  String
+  // The address as it was when the job closed (COMPLETED/REJECTED), so later
+  // edits to the Address row can't rewrite a finished job's history. Written
+  // by the complaint_freeze_address database trigger — no service code sets
+  // it — and returned in place of the live `address` by the query extension
+  // in prisma.service.ts. Null while the job is open: an open job follows
+  // edits (a corrected flat number must reach the provider).
+  addressSnapshot Json?
   // The device-type group this ticket is for — a complaint always represents
   // exactly one group's worth of work (e.g. "AC + Fridge"), so it can be
   // serviced by a single provider. See DeviceTypeGroup.

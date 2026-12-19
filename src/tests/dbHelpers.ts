@@ -61,6 +61,7 @@ export async function resetAllTestTables() {
   await prisma.subscription.deleteMany({});
   await prisma.device.deleteMany({});
   await prisma.deviceTypeGroup.deleteMany({});
+  await prisma.addressTransfer.deleteMany({});
   await prisma.address.deleteMany({});
   await prisma.otp.deleteMany({});
   await prisma.providerSignupRequest.deleteMany({});

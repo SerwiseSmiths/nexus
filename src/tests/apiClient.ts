@@ -9,6 +9,7 @@ export function testRequest(app: Express) {
     post:   (url: string) => request(app).post(url).set('x-app-id', 'serwise-app'),
     get:    (url: string) => request(app).get(url).set('x-app-id', 'serwise-app'),
     patch:  (url: string) => request(app).patch(url).set('x-app-id', 'serwise-app'),
+    put:    (url: string) => request(app).put(url).set('x-app-id', 'serwise-app'),
     delete: (url: string) => request(app).delete(url).set('x-app-id', 'serwise-app'),
   };
 }

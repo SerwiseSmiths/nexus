@@ -282,9 +282,139 @@ router.get('/active-plan', auth, SubscriptionController.activePlanSummary);
 
 router.get('/addresses', auth, AddressController.getAll);
 router.post('/addresses', auth, AddressController.create);
+
+/**
+ * @swagger
+ * /me/addresses/previous:
+ *   get:
+ *     summary: Get own previous addresses
+ *     description: Addresses archived as MOVED or ARCHIVED, newest first. Deleted ones are not included.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200: { description: Previous addresses fetched successfully }
+ */
+// Registered before /addresses/:id so "previous" is not read as an id.
+router.get('/addresses/previous', auth, AddressController.getPrevious);
+
+/**
+ * @swagger
+ * /me/addresses/transfers:
+ *   get:
+ *     summary: Get own move-house history
+ *     description: Each move with its from/to address and the device ids that moved, newest first.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200: { description: Moves fetched successfully }
+ */
+router.get('/addresses/transfers', auth, AddressController.getTransfers);
+
 router.get('/addresses/:id', auth, AddressController.getOne);
 router.put('/addresses/:id', auth, AddressController.update);
+
+/**
+ * @swagger
+ * /me/addresses/{id}:
+ *   delete:
+ *     summary: Delete own address
+ *     description: Soft delete (archiveReason DELETED). Not listed among previous addresses.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Address deleted successfully }
+ *       404: { description: Address not found }
+ *       409: { description: A service request is in progress at this address }
+ */
 router.delete('/addresses/:id', auth, AddressController.remove);
+
+/**
+ * @swagger
+ * /me/addresses/{id}/archive:
+ *   patch:
+ *     summary: Archive own address
+ *     description: Soft delete with archiveReason ARCHIVED; it then appears among previous addresses. Devices stay linked to it.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Address archived successfully }
+ *       404: { description: Address not found }
+ *       409: { description: A service request is in progress at this address }
+ */
+router.patch('/addresses/:id/archive', auth, AddressController.archive);
+
+/**
+ * @swagger
+ * /me/addresses/{id}/restore:
+ *   patch:
+ *     summary: Restore one of own previous addresses
+ *     description: Makes a MOVED or ARCHIVED address active again. Devices are not moved back.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Address restored successfully }
+ *       404: { description: Address not found }
+ */
+router.patch('/addresses/:id/restore', auth, AddressController.restore);
+
+/**
+ * @swagger
+ * /me/addresses/{id}/move:
+ *   post:
+ *     summary: Move house
+ *     description: >
+ *       Moves devices from this address to another of the caller's active addresses, in one transaction,
+ *       and archives this address as MOVED unless archiveOld is false. Complaints are not moved.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [toAddressId]
+ *             properties:
+ *               toAddressId: { type: string }
+ *               deviceIds:
+ *                 type: array
+ *                 items: { type: string }
+ *                 description: Devices to move. Omit to move every active device at this address.
+ *               archiveOld: { type: boolean, default: true }
+ *               note: { type: string, maxLength: 500 }
+ *     responses:
+ *       200: { description: "Moved successfully: { transfer, fromAddress, toAddress }" }
+ *       400: { description: Same address, a device not at this address, or nothing to move }
+ *       404: { description: Address or new address not found }
+ *       409: { description: A service request is in progress at this address or on a selected device }
+ */
+router.post('/addresses/:id/move', auth, AddressController.move);
 
 // ─── Bank account ────────────────────────────────────────────────────────────
 
