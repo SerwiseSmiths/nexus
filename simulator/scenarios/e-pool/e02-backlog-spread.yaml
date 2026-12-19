@@ -1,0 +1,43 @@
+id: E-02
+name: A backlog is handed out one job at a time, oldest first
+description: |
+  Three complaints are waiting when Ravi switches on duty. He gets only the
+  oldest; the others wait ("providers busy" — no admin alert). Each time he
+  accepts, the next sweep offers him the next oldest.
+tags: [pool, duty, backlog]
+start: 2026-12-15 10:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    onDuty: false
+
+complaints:
+  - name: oldest
+    raisedAt: "-3h"
+  - name: middle
+    raisedAt: "-2h"
+  - name: newest
+    raisedAt: "-1h"
+
+steps:
+  - dutyOn: ravi
+  - expect:
+      - complaint: oldest
+        offeredTo: ravi
+      - complaint: middle
+        waiting: providers-busy
+      - complaint: newest
+        waiting: providers-busy
+      - telegramAlerts: 0
+  - accept: ravi
+  - advance: 1m
+  - expect:
+      complaint: middle
+      offeredTo: ravi
+  - accept: ravi
+  - advance: 1m
+  - expect:
+      - complaint: newest
+        offeredTo: ravi
+      - waitingCount: 0

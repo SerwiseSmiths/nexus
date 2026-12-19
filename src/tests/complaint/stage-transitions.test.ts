@@ -39,7 +39,7 @@ describe('PATCH /api/complaint/:id/stage', () => {
     await prisma.$disconnect();
   });
 
-  it('allows the assigned provider to make a legal transition', async () => {
+  it('does not let a provider skip the entry QR scan (fixed 2026-12-14)', async () => {
     const customer = await createUser(Role.CUSTOMER);
     const provider = await createUser(Role.PROVIDER);
     const address = await createAddressFor(customer.id);
@@ -51,30 +51,34 @@ describe('PATCH /api/complaint/:id/stage', () => {
       .set('Authorization', `Bearer ${token}`)
       .send({ stage: 'QR_VALIDATED' });
 
-    expect(res.status).toBe(200);
-    expect(res.body.data.complaint.stage).toBe('QR_VALIDATED');
+    expect(res.status).toBe(400);
+    const unchanged = await prisma.complaint.findUnique({ where: { id: complaint.id } });
+    expect(unchanged?.stage).toBe('ENTRANCE');
   });
 
-  it('allows APPROVAL → IN_PROGRESS and IN_PROGRESS → PAYMENT (added 2026-09-12)', async () => {
+  it('refuses forward steps that have their own endpoint: APPROVAL → IN_PROGRESS, PAYMENT → COMPLETED (fixed 2026-12-14)', async () => {
     const customer = await createUser(Role.CUSTOMER);
     const provider = await createUser(Role.PROVIDER);
     const address = await createAddressFor(customer.id);
-    const complaint = await createComplaintFor(customer.id, address.id, { providerId: provider.id, stage: 'APPROVAL' });
     const token = signAccessToken(provider);
 
+    // Would skip the customer's quote approval.
+    const approval = await createComplaintFor(customer.id, address.id, { providerId: provider.id, stage: 'APPROVAL' });
     const toInProgress = await testRequest(app)
-      .patch(`/api/complaint/${complaint.id}/stage`)
+      .patch(`/api/complaint/${approval.id}/stage`)
       .set('Authorization', `Bearer ${token}`)
       .send({ stage: 'IN_PROGRESS' });
-    expect(toInProgress.status).toBe(200);
-    expect(toInProgress.body.data.complaint.stage).toBe('IN_PROGRESS');
+    expect(toInProgress.status).toBe(400);
 
-    const toPayment = await testRequest(app)
-      .patch(`/api/complaint/${complaint.id}/stage`)
+    // Would close the job without settling the payment.
+    const payment = await createComplaintFor(customer.id, address.id, { providerId: provider.id, stage: 'PAYMENT' });
+    const toCompleted = await testRequest(app)
+      .patch(`/api/complaint/${payment.id}/stage`)
       .set('Authorization', `Bearer ${token}`)
-      .send({ stage: 'PAYMENT' });
-    expect(toPayment.status).toBe(200);
-    expect(toPayment.body.data.complaint.stage).toBe('PAYMENT');
+      .send({ stage: 'COMPLETED' });
+    expect(toCompleted.status).toBe(400);
+    const stillPayment = await prisma.complaint.findUnique({ where: { id: payment.id } });
+    expect(stillPayment?.stage).toBe('PAYMENT');
   });
 
   it('rejects APPROVAL → PAYMENT directly, skipping IN_PROGRESS (added 2026-09-12)', async () => {
@@ -154,7 +158,7 @@ describe('PATCH /api/complaint/:id/stage', () => {
     const res = await testRequest(app)
       .patch(`/api/complaint/${complaint.id}/stage`)
       .set('Authorization', `Bearer ${token}`)
-      .send({ stage: 'QR_VALIDATED' });
+      .send({ stage: 'REJECTED' });
 
     expect(res.status).toBe(404);
     expect(res.body.message).toBe('Complaint not found or not assigned to you');

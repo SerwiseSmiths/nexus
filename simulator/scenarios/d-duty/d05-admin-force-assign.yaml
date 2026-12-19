@@ -1,0 +1,30 @@
+id: D-05
+name: Admin force-assign ignores duty and skips the popup
+description: |
+  Nobody is on duty, so the complaint waits. An admin assigns it directly to
+  Ravi (off duty) from watchtower. It's accepted on his behalf — no popup, no
+  5-minute timer — and stays his.
+tags: [admin, duty]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    onDuty: false
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      waiting: no-provider
+  - adminAssign: { complaint: c1, provider: ravi }
+  - advance: 30m
+  - expect:
+      - complaint: c1
+        assignedTo: ravi
+        offerOrder: []
+      - provider: ravi
+        onDuty: false

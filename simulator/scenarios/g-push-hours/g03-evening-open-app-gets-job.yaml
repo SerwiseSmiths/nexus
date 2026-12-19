@@ -1,0 +1,28 @@
+id: G-03
+name: After 17:00 — opening the app delivers the waiting job straight away
+description: |
+  At 21:00 nobody has the app open, so the complaint waits. When Ravi (on
+  duty) opens radix 25 minutes later, nexus offers it to him immediately.
+tags: [push-hours, online, pool]
+start: 2026-12-15 21:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    online: false
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      waiting: no-provider
+  - advance: 25m
+  - appOpen: ravi
+  - expect:
+      - complaint: c1
+        offeredTo: ravi
+      - provider: ravi
+        online: true

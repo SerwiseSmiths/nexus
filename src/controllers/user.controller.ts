@@ -1,12 +1,12 @@
 import { Response, NextFunction } from 'express';
-import { DeviceType } from '@prisma/client';
+import { AddressArchiveReason, DeviceType } from '@prisma/client';
 import { AuthRequest } from '@/middlewares/auth.middleware';
 import { UserService } from '@/services/user.service';
-import { AddressService, type CreateAddressInput, type UpdateAddressInput } from '@/services/address.service';
+import { AddressService } from '@/services/address.service';
 import { BankService } from '@/services/bank.service';
 import { RealtimeService } from '@/services/realtime.service';
 import { ApiResponse } from '@/utils/apiResponse';
-import { isValidPhoneNo } from '@/utils/validators';
+import { createAddressSchema, isValidPhoneNo, moveAddressSchema, updateAddressSchema } from '@/utils/validators';
 import type {
   UploadAvatarBody,
   UpdateProfileBody,
@@ -264,12 +264,10 @@ export class UserController {
 
   static async createCustomerAddress(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const body = req.body as CreateAddressInput;
-      if (!body.houseNo || !body.societyName) {
-        return ApiResponse.error(res, 400, 'houseNo and societyName are required');
-      }
+      const parsed = createAddressSchema.safeParse(req.body);
+      if (!parsed.success) return ApiResponse.error(res, 400, parsed.error.issues[0].message);
 
-      const address = await AddressService.create(req.params.id as string, body);
+      const address = await AddressService.create(req.params.id as string, parsed.data);
       return ApiResponse.success(res, 201, 'Address created successfully', { address });
     } catch (error) {
       next(error);
@@ -278,8 +276,10 @@ export class UserController {
 
   static async updateCustomerAddress(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const body = req.body as UpdateAddressInput;
-      const address = await AddressService.update(req.params.addressId as string, req.params.id as string, body);
+      const parsed = updateAddressSchema.safeParse(req.body);
+      if (!parsed.success) return ApiResponse.error(res, 400, parsed.error.issues[0].message);
+
+      const address = await AddressService.update(req.params.addressId as string, req.params.id as string, parsed.data);
       if (!address) return ApiResponse.error(res, 404, 'Address not found');
 
       return ApiResponse.success(res, 200, 'Address updated successfully', { address });
@@ -290,7 +290,11 @@ export class UserController {
 
   static async archiveCustomerAddress(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const address = await AddressService.delete(req.params.addressId as string, req.params.id as string);
+      const address = await AddressService.delete(
+        req.params.addressId as string,
+        req.params.id as string,
+        AddressArchiveReason.ARCHIVED,
+      );
       if (!address) return ApiResponse.error(res, 404, 'Address not found');
 
       return ApiResponse.success(res, 200, 'Address archived successfully', { address });
@@ -301,10 +305,43 @@ export class UserController {
 
   static async restoreCustomerAddress(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const address = await AddressService.restore(req.params.addressId as string, req.params.id as string);
+      const address = await AddressService.restore(req.params.addressId as string, req.params.id as string, {
+        asAdmin: true,
+      });
       if (!address) return ApiResponse.error(res, 404, 'Address not found');
 
       return ApiResponse.success(res, 200, 'Address restored successfully', { address });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** Move house for a customer: devices from addressId to body.toAddressId. */
+  static async moveCustomerAddress(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const parsed = moveAddressSchema.safeParse(req.body);
+      if (!parsed.success) return ApiResponse.error(res, 400, parsed.error.issues[0].message);
+
+      const result = await AddressService.moveHouse({
+        userId:        req.params.id as string,
+        fromAddressId: req.params.addressId as string,
+        toAddressId:   parsed.data.toAddressId,
+        deviceIds:     parsed.data.deviceIds,
+        archiveOld:    parsed.data.archiveOld ?? true,
+        note:          parsed.data.note,
+        actorId:       req.user!.id,
+        actorRole:     req.user!.role,
+      });
+      return ApiResponse.success(res, 200, 'Moved successfully', result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getCustomerAddressTransfers(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const transfers = await AddressService.getTransfersByUser(req.params.id as string);
+      return ApiResponse.success(res, 200, 'Moves fetched successfully', { transfers });
     } catch (error) {
       next(error);
     }

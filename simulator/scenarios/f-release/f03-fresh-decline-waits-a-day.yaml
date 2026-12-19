@@ -1,0 +1,34 @@
+id: F-03
+name: A job declined just before 9:00 is not re-offered at 9:00, but the next day
+description: |
+  The complaint is raised at 08:20 and Ravi declines it at 08:23. The 9:00
+  release only restarts rounds that began more than 60 minutes earlier, so he
+  isn't asked again half an hour later. It stays in the pool until the next
+  morning's release.
+tags: [release, rounds]
+start: 2026-12-16 08:20
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - advance: 3m
+  - reject: ravi
+  - expect:
+      complaint: c1
+      waiting: no-provider
+  - advanceTo: "2026-12-16 09:05"
+  - expect:
+      complaint: c1
+      round: 1
+      waiting: true
+  - advanceTo: "2026-12-17 09:01"
+  - expect:
+      complaint: c1
+      round: 2
+      offeredTo: ravi

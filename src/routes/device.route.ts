@@ -146,6 +146,40 @@ router.get('/customer/:userId', auth, authorize([Role.PROVIDER, Role.ADMIN]), De
 
 /**
  * @swagger
+ * /device/customer/{userId}/{deviceId}/address:
+ *   patch:
+ *     summary: Place a customer's device at another of their addresses (ADMIN)
+ *     description: Records a RELOCATED work-history entry. Refused (409) while a service request is open on the device.
+ *     tags: [Device]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: userId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: path
+ *         name: deviceId
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [addressId]
+ *             properties:
+ *               addressId: { type: string }
+ *     responses:
+ *       200: { description: Device address updated successfully }
+ *       404: { description: Device or address not found }
+ *       409: { description: A service request is in progress on this device }
+ */
+router.patch('/customer/:userId/:deviceId/address', auth, authorize([Role.ADMIN]), DeviceController.setAddressForCustomer);
+
+/**
+ * @swagger
  * /device:
  *   get:
  *     summary: List all devices for the authenticated user
@@ -237,13 +271,20 @@ router.get('/:id', auth, DeviceController.getDevice);
  *               metadata:
  *                 type: object
  *                 description: Full metadata object — must match the device's original schema
+ *               addressId:
+ *                 type: string
+ *                 description: >
+ *                   Place the device at another of the caller's active addresses. Records a RELOCATED
+ *                   work-history entry. Refused (409) while a service request is open on the device.
  *     responses:
  *       200:
  *         description: Device updated successfully
  *       400:
  *         description: Invalid metadata
  *       404:
- *         description: Device not found
+ *         description: Device or address not found
+ *       409:
+ *         description: A service request is in progress on this device
  *       401:
  *         description: Unauthorized
  */

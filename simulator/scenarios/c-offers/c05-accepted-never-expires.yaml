@@ -1,0 +1,27 @@
+id: C-05
+name: An accepted job is never taken away by the sweep
+description: |
+  Once Ravi accepts, the 5-minute offer timer no longer applies — hours later
+  the job is still his.
+tags: [offers, expiry]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+  - name: amit
+    location: { north: 9 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - accept: ravi
+  - advance: 3h
+  - expect:
+      - complaint: c1
+        assignedTo: ravi
+        offerOrder: [ravi]
+      - provider: amit
+        offers: 0

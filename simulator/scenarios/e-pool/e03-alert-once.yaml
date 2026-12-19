@@ -1,0 +1,23 @@
+id: E-03
+name: Admins are alerted once per waiting spell, not every minute
+description: |
+  Nobody can take the complaint for an hour. The sweep retries every minute,
+  but admins get exactly one Telegram alert.
+tags: [pool, waiting, alerts]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    onDuty: false
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - advance: 1h
+  - expect:
+      - complaint: c1
+        waiting: no-provider
+      - telegramAlerts: 1

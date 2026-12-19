@@ -1,0 +1,26 @@
+id: A-06
+name: Only providers with the right skill are offered
+description: |
+  The nearest provider only services fridges. An AC complaint must go to the
+  AC provider further away.
+tags: [eligibility, skills]
+start: 2026-12-15 11:00
+
+providers:
+  - name: fridge_guy
+    location: { north: 1 }
+    skills: [fridge]
+  - name: ac_guy
+    location: { north: 12 }
+    skills: [air_conditioner, fridge]
+
+complaints:
+  - name: c1
+    device: air_conditioner
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: ac_guy
+      neverOfferedTo: [fridge_guy]

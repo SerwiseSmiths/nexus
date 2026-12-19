@@ -60,6 +60,8 @@ const PROFILE_SELECT = {
         where:  { isDeleted: false },
         select: { key: true, name: true, deviceTypes: true },
       },
+      isOnDuty:      true,
+      dutyChangedAt: true,
     },
   },
 } satisfies Prisma.UserSelect;
@@ -68,7 +70,13 @@ type ProfileRow = Prisma.UserGetPayload<{ select: typeof PROFILE_SELECT }>;
 
 function flattenProfile(user: ProfileRow) {
   const { providerProfile, ...rest } = user;
-  return { ...rest, skillGroups: providerProfile?.skillGroups ?? [] };
+  return {
+    ...rest,
+    skillGroups:   providerProfile?.skillGroups ?? [],
+    // Duty switch (providers only; always false for customers/admins).
+    isOnDuty:      providerProfile?.isOnDuty ?? false,
+    dutyChangedAt: providerProfile?.dutyChangedAt ?? null,
+  };
 }
 
 const PROVIDER_DETAIL_SELECT = {
@@ -91,6 +99,8 @@ const PROVIDER_DETAIL_SELECT = {
       currentAddress:  { select: PROVIDER_ADDRESS_SELECT },
       aadharAddress:   { select: PROVIDER_ADDRESS_SELECT },
       adminNotes:      true,
+      isOnDuty:        true,
+      dutyChangedAt:   true,
       providerTierId:  true,
       providerTier:    { select: { id: true, name: true, color: true } },
       bankAccount: {
@@ -121,6 +131,8 @@ function flattenProviderDetail(user: ProviderDetailRow) {
     currentAddress:     providerProfile?.currentAddress ?? null,
     aadharAddress:      providerProfile?.aadharAddress ?? null,
     adminNotes:         providerProfile?.adminNotes ?? null,
+    isOnDuty:           providerProfile?.isOnDuty ?? false,
+    dutyChangedAt:      providerProfile?.dutyChangedAt ?? null,
     bankAccount:        providerProfile?.bankAccount ?? null,
     providerTierId:     providerProfile?.providerTierId ?? null,
     providerTierName:   providerProfile?.providerTier?.name ?? null,
@@ -795,7 +807,9 @@ export class UserService {
     return { ...customer, addresses, walletBalance };
   }
 
-  static async updateCustomer({ customerId, firstName, lastName, phoneNo, email }: UpdateCustomerInput) {
+  static async updateCustomer({
+    customerId, firstName, lastName, phoneNo, email, imageBase64, imageMimeType,
+  }: UpdateCustomerInput) {
     const customer = await prisma.user.findFirst({
       where: { id: customerId, role: Role.CUSTOMER, isDeleted: false },
     });
@@ -810,9 +824,18 @@ export class UserService {
       if (existingEmail) throw new ApiError(409, 'Email already in use');
     }
 
+    let avatar: string | undefined;
+    if (imageBase64) {
+      if (!imageMimeType || !['image/jpeg', 'image/png', 'image/webp'].includes(imageMimeType)) {
+        throw new ApiError(400, 'Profile picture must be a JPG, PNG or WebP image');
+      }
+      avatar = await UploadService.uploadAvatar(imageBase64, imageMimeType, customerId);
+    }
+
     return prisma.user.update({
       where: { id: customerId },
       data: {
+        ...(avatar && { avatar }),
         ...(firstName !== undefined && { firstName: firstName.trim() }),
         ...(lastName !== undefined && { lastName: lastName.trim() }),
         ...(phoneNo !== undefined && { phoneNo: phoneNo.trim() }),

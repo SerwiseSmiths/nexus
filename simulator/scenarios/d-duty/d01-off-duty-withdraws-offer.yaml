@@ -1,0 +1,32 @@
+id: D-01
+name: Going off duty hands an unanswered offer to someone else, no penalty
+description: |
+  Ravi has a popup showing and switches OFF duty instead of answering. The
+  offer is withdrawn and given to Amit right away. It doesn't count as a miss
+  for Ravi.
+tags: [duty, offers]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+  - name: amit
+    location: { north: 9 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: ravi
+  - dutyOff: ravi
+  - expect:
+      - complaint: c1
+        offeredTo: amit
+        offerOrder: [ravi, amit]
+      - provider: ravi
+        onDuty: false
+        missedOffers: 0
+        pendingOffer: none

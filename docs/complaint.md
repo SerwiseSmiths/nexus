@@ -2,7 +2,7 @@
 
 Living reference for the service-request lifecycle — creation, provider matching, on-site QR entry, quoting, payment, and reopening — shared by **serwise** (customer), **radix** (provider), and **watchtower** (admin). Read this before touching complaint code; same purpose as `docs/authentication.md` and `docs/device.md`.
 
-Last verified against the codebase: 2026-09-27.
+Last verified against the codebase: 2026-12-14 (assignment sections).
 
 ---
 
@@ -12,7 +12,7 @@ A **`Complaint`** is a single service ticket. It moves through a fixed 6-stage s
 
 Three distinct actor surfaces:
 - **Customer** (serwise): creates complaints, generates entry QR, responds to quotes, can reopen a closed complaint.
-- **Provider** (radix): accepts/rejects assignment, validates entry QR, submits quotes, links a device, completes payment. Only sees the full-screen job-assignment popup live during 9am-6pm IST (see §5.1); claims any held-back ones on app open.
+- **Provider** (radix): switches **on/off duty** (only on-duty providers are offered jobs, at any hour — §5.1), accepts/rejects assignment, validates entry QR, submits quotes, links a device, completes payment.
 - **Admin** (watchtower): full visibility, manual assignment, can act on a customer's behalf (`asAdmin`) for quote response and reopen, and (added 2026-09-13) can enter a quote on the assigned provider's behalf (`asAdmin` on `addQuote` too — see §6).
 
 Every complaint carries a dated audit trail (`ComplaintLog`, see §6.5) of every stage change, assignment, and quote event — added 2026-09-13, surfaced in watchtower's ticket detail "Ticket Activity" tab.
@@ -22,10 +22,12 @@ Every complaint carries a dated audit trail (`ComplaintLog`, see §6.5) of every
 ## 2. The State Machine
 
 ```
-ENTRANCE ──► QR_VALIDATED ──► ESTIMATION ──► APPROVAL ──► PAYMENT ──► COMPLETED
-    │              │               │             │            │
-    └──────────────┴───────────────┴─────────────┴────────────┴──► REJECTED
+ENTRANCE ──► QR_VALIDATED ──► ESTIMATION ──► APPROVAL ──► IN_PROGRESS ──► PAYMENT ──► COMPLETED
+    │              │               │             │             │             │
+    └──────────────┴───────────────┴─────────────┴─────────────┴─────────────┴──► REJECTED
 ```
+
+`PATCH /:id/stage` (`updateStage`) only performs `→ REJECTED` and ADMIN's `ENTRANCE → QR_VALIDATED` (since 2026-12-14); every other edge is owned by the endpoint in the table below.
 
 Defined in `STAGE_TRANSITIONS` (`src/services/complaint.service.ts:50-58`), enforced by `updateStage`. **`COMPLETED` and `REJECTED` are terminal** — no transition leaves them (a closed complaint can only move again via `POST /:id/reopen`, which creates a brand-new complaint row, not a stage change on the old one).
 
@@ -36,7 +38,8 @@ Not every stage change goes through `updateStage`/`STAGE_TRANSITIONS` — severa
 | `ENTRANCE → QR_VALIDATED` | `POST /:id/qr/validate` | token match + not expired |
 | `QR_VALIDATED → ESTIMATION` | `PATCH /:id/device` | only if currently `QR_VALIDATED` |
 | `* → APPROVAL` | `POST /:id/quote` | must be `QR_VALIDATED`/`ESTIMATION` |
-| `APPROVAL → PAYMENT` or `COMPLETED` | `PATCH /:id/quote/respond` | must be `APPROVAL`; zero-amount quotes skip straight to `COMPLETED` |
+| `APPROVAL → IN_PROGRESS` or `COMPLETED` | `PATCH /:id/quote/respond` | guarded on `APPROVAL` + `PENDING` quote; zero-amount quotes skip straight to `COMPLETED` |
+| `IN_PROGRESS → PAYMENT` | `completeService` | must be `IN_PROGRESS` |
 | `APPROVAL → REJECTED` | `PATCH /:id/quote/respond` (declined) | must be `APPROVAL` |
 | `PAYMENT → COMPLETED` | `PATCH /:id/complete-payment` | must be `PAYMENT` |
 
@@ -54,7 +57,7 @@ Mounted at `/api/complaint` (singular — not `/complaints`). All in `src/routes
 | `GET /` | `auth`, `[ADMIN]` | `listComplaints` |
 | `GET /my` | `auth`, `[CUSTOMER]` | `myComplaints` |
 | `GET /assigned` | `auth`, `[PROVIDER]` | `assignedComplaints` |
-| `GET /assignment/pending` | `auth`, `[PROVIDER]` | `pendingAssignment` — claims every deferred job-assignment popup (added 2026-09-13, see §5.1) |
+| `GET /assignment/pending` | `auth`, `[PROVIDER]` | `pendingAssignment` — **legacy**: drains popups deferred by the removed 9am-6pm rule (§5.1); nothing new is deferred |
 | `GET /:id` | `auth` only — ownership checked in-service | `getComplaint` |
 | `DELETE /:id` | `auth` only — ownership checked in-service | `deleteComplaint` |
 | `PATCH /:id/stage` | `auth`, `[PROVIDER, ADMIN]` | `updateStage` |
@@ -72,6 +75,8 @@ Mounted at `/api/complaint` (singular — not `/complaints`). All in `src/routes
 | `POST /:id/qr/request-scan` | `auth`, `[PROVIDER]` | `requestEntranceScan` |
 | `POST /:id/reopen` | `auth`, `[CUSTOMER, ADMIN]` | `reopenComplaint` |
 | `PATCH /:id/dev/advance` | `auth` only, **route registered only when `NODE_ENV !== 'production'`** | `devAdvanceStage` |
+
+Related, outside `/api/complaint` (added 2026-12-07, §5.1): `GET|PATCH /api/me/duty` (`[PROVIDER]`), `POST /api/me/heartbeat` (`[PROVIDER]`, added 2026-12-14), `GET|PATCH /api/user/providers/:id/duty` (`[ADMIN]`), `GET|POST /api/jobs/assignment-sweep` (scheduler, `Authorization: Bearer <CRON_SECRET>`).
 
 ### 3.1 Ownership pattern — now consistent (fixed 2026-09-12)
 Every provider-scoped service method filters its `findFirst` by `providerId`, returning **404** `"Complaint not found or not assigned to you"` for both "doesn't exist" and "not yours" (non-leaking). `getById`, `deleteComplaint`, and `linkDevice` used to return **403** `"Forbidden"` for the ownership case instead — standardized to 404 across the board so no endpoint tells an unrelated caller "this exists but isn't yours." `authorize([...])` role gates (wrong role entirely) still correctly 403 — that's a different, legitimate signal from `authorize.middleware.ts`, not a leak.
@@ -92,7 +97,7 @@ Every provider-scoped service method filters its `findFirst` by `providerId`, re
 
 ## 5. Provider Assignment & Auto-Matching
 
-`autoAssignProvider` (`service.ts:201-260`): filters active `PROVIDER` users, excludes `excludeIds`, matches `providerProfile.skills` against the complaint's device type **only if the complaint has a linked device** (unknown device type → matches any active provider), picks whoever has the fewest currently-open complaints. Zero matches → complaint stays unassigned, Telegram-alerts admins (`TelegramService.notifyNoProviderMatch`) — no retry loop of its own.
+`autoAssignProvider` — **rewritten 2026-12-07**, see §5.1 and `docs/complaint-assignment-algorithm.md`. Eligibility and ranking live in `assignment-ranking.service.ts`. Zero eligible providers → the complaint is marked waiting (`waitingSince`), admins are Telegram-alerted once, and it is re-offered when a provider goes on duty and by the sweep.
 
 **Two places call this and are meant to keep a complaint moving toward a provider — both had the same bug, both fixed 2026-09-12:**
 - `rejectAssignment` (`service.ts:466-503`) — clears `providerId`, records a `ComplaintRejection` row (was the `rejectedProviderIds` array until 2026-11-27), sends a notification promising *"we are finding another [provider]."* Previously never actually called `autoAssignProvider` — the complaint just silently stalled unassigned until an admin manually reassigned it. Now re-runs `autoAssignProvider` right after, excluding every provider with a `ComplaintRejection` row.
@@ -102,22 +107,31 @@ If you add a third path that creates or re-queues a complaint, check whether it 
 
 `assignProvider` (admin, manual) blocks assigning to a `COMPLETED`/`REJECTED` complaint (400) and resets `providerAccepted`. `acceptAssignment` 400s on double-accept. Both are `providerId`-scoped, 404 for a non-assigned provider. `assignProvider`'s `AssignProviderInput` optionally carries `actorId`/`actorRole` (added 2026-09-13) — the admin route passes the caller's own id/role; `autoAssignProvider`'s system-triggered calls leave both unset, recorded as `null` on the audit log (§6.5).
 
-### 5.1 Business-hours job-assignment popup (added 2026-09-13)
+### 5.1 Duty switch, ranking and offer expiry (replaced the business-hours rule 2026-12-07)
 
-The full-screen "New Job" popup in radix is only allowed to fire **live** between **9am-6pm IST** (`isWithinBusinessHours`, `service.ts` — IST is a fixed UTC+5:30 offset, computed by shifting the `Date` and reading UTC getters back off it, no timezone-database dependency). This applies to every path that reaches `assignProvider` — manual admin assignment, `autoAssignProvider` (on create/reject/reopen), and the sweep's own reassignment.
+Design: `docs/complaint-assignment-algorithm.md` (Phase 1 is what's built: one provider offered at a time; batches of 3 are Phase 2).
 
-**Enforced in `NODE_ENV=production` only (added 2026-09-16)** — `isWithinBusinessHours` returns `true` unconditionally for every other environment (`local`, `development`/dev-UAT, `test`), so assignments in dev/UAT fire the popup immediately at any hour, un-gated. Testing/demoing the feature end-to-end (not just its deferred/reassignment path) still requires hitting the real production environment or temporarily flipping this check locally.
-
-- **Inside the window**: unchanged from before this date — the provider-facing FCM push (`dataOnly`, `metadata.event: 'complaint_assigned'`) and the realtime `complaint:assigned` broadcast both fire immediately.
-- **Outside the window**: `Complaint.assignmentPending = true` and `Complaint.assignmentDeadline` is set to **6pm IST the next calendar day** (`nextAssignmentDeadline`). The provider-facing push/realtime are *not* sent — `RealtimeService.emitProviderAssigned(complaint, notifyProvider)`'s second arg gates this; the customer-facing `complaint:provider_assigned` event is unaffected either way.
-- **Claiming**: `GET /complaint/assignment/pending` (`ComplaintService.claimPendingAssignments`) — called by radix on app cold-start and every foreground resume. Claims **all** of a provider's deferred assignments in one call (not just the oldest), clears `assignmentPending`/`assignmentDeadline` on each, logs `ASSIGNMENT_POPUP_DELIVERED` per complaint, and returns the full list in the REST response so radix can queue and show every popup in turn. Deliberately does **not** also emit realtime/push here — the REST response *is* the delivery; emitting both was found to double-trigger the popup (the realtime channel is already connected by the time the REST call resolves).
-- **Reassignment sweep**: `ComplaintService.reassignExpiredPendingAssignments` (`src/jobs/assignmentDeadlineSweep.ts`, `setInterval` every 5 minutes, started in `server.ts`) reassigns any complaint whose `assignmentDeadline` has passed with `assignmentPending` still `true` — same `rejectedProviderIds`-exclusion + `autoAssignProvider` re-run as `rejectAssignment`. **Concurrency-safe by construction**: the actual reassignment write is a `updateMany` gated on `assignmentPending: true` still being true at write time (not just at the initial read), so a provider who claims their popup in the same instant the sweep decides to reassign it can't be yanked off the job it just showed them — the sweep's write becomes a no-op (`count === 0`, skipped) instead.
+- **No business hours.** The old 9am-6pm IST popup deferral (`isWithinBusinessHours`, `nextAssignmentDeadline`) is gone. Whether a provider is offered jobs depends on `ProviderProfile.isOnDuty` plus, outside the push hours, being online (next bullet). `assignmentPending` is never set any more; `claimPendingAssignments` only drains rows deferred before the change (and gives each a normal offer deadline).
+- **Push hours / online (added 2026-12-14, design doc §3.6).** Inside `ASSIGNMENT_PUSH_HOURS_START_IST`–`_END_IST` (9–17, `[start, end)`, wraps when start > end; `isWithinPushHours`) every on-duty provider is eligible and pushed even with the app closed. Outside them `loadProviderSnapshot` only takes providers with `ProviderProfile.lastSeenAt` within `ASSIGNMENT_ONLINE_WINDOW_SECONDS` (150). Radix's `useOnlineHeartbeat` sends `POST /me/heartbeat {active: true}` every 60 s while the app is in the foreground and `{active: false}` on background (clears `lastSeenAt`). `ProviderDutyService.heartbeat`: an on-duty provider coming online (stale/null → fresh) outside push hours triggers `dispatchUnassignedComplaints`. Offers record `metadata.ranking.onlineOnly`. Test fixtures create providers online by default (`online: false` to opt out), so suites don't depend on the clock.
+- **Duty switch** (`provider-duty.service.ts`): `PATCH /me/duty` (radix home screen) or `PATCH /user/providers/:id/duty` (watchtower). Idempotent, guarded flip. Every on-duty stretch is a `ProviderDutySession` row (`startedBy`/`endedBy`: `PROVIDER`/`ADMIN`/`AUTO`). Going **on** clears the missed-offer count and offers waiting complaints (`dispatchUnassignedComplaints`). Going **off** withdraws every un-accepted `ENTRANCE` offer (`withdrawPendingOffers` → `ComplaintRejection` row, `ASSIGNMENT_OFFER_WITHDRAWN` log, `complaint:unassigned` to the provider) and re-offers it; accepted jobs stay. Emits `duty:changed` to `provider:{id}` (and watchtower). The migration put every active provider on duty.
+- **Eligibility** (`AssignmentRankingService.rankCandidates`): active PROVIDER, on duty, skill group covers `groupId`, not offered this complaint in its **current round** (`ComplaintRejection` rows with `round` = `Complaint.assignmentRound` — rejected, expired or withdrawn; earlier-round decliners are eligible but ranked last, see "Pool" below), fewer than `ASSIGNMENT_MAX_OPEN_JOBS` (4) open jobs, no other unanswered offer, and in range: haversine distance from `currentAddress` ≤ `ASSIGNMENT_MAX_DISTANCE_KM` (15) when both sides have coordinates; otherwise same `city` (trimmed, case-insensitive); if the complaint address has neither, location is not checked.
+- **Ranking**: earlier-round decliners last → jobs accepted in the last `ASSIGNMENT_WORKLOAD_WINDOW_DAYS` (7) ÷ distinct IST days with duty in that window (min 1) → open jobs → oldest last accepted job (never = first) → nearest → id. The winner's numbers are stored on the `PROVIDER_ASSIGNED` log (`metadata.ranking`).
+- **Offers expire.** Every non-forced assignment sets `assignmentDeadline = now + ASSIGNMENT_OFFER_TIMEOUT_MINUTES` (5). Offers are always pushed/broadcast immediately (`complaint_assigned` data push + `complaint:assigned`).
+- **Concurrency.** Auto-assign writes with `onlyIfUnassigned` (`updateMany … providerId: null`), so two dispatchers can't double-assign. Accept/reject are guarded on `providerId` + `providerAccepted: false` (409 `"This job is no longer assigned to you"` if the sweep or a withdrawal got there first). The sweep's take-back is guarded the same way, so an accept landing first wins.
+- **Assignment sweep** (`src/jobs/assignmentSweep.ts` → `runAssignmentSweep`): `expireUnansweredOffers` (take back offers past their deadline, `ASSIGNMENT_OFFER_EXPIRED` log), `ProviderDutyService.recordMissedOffer` per miss (at `ASSIGNMENT_MISSED_OFFERS_BEFORE_OFF_DUTY` (3) in a row → switched off duty by `AUTO` + a push), then `startNewAssignmentRounds` (daily pool release, below), then `dispatchUnassignedComplaints` (pool matching, below). Any accept/reject resets the missed count. **Triggers:** `setInterval` every minute on a long-running server (`server.ts`), and `GET|POST /jobs/assignment-sweep` with `Authorization: Bearer <CRON_SECRET>` — **required on Vercel**, where `api/index.ts` never starts the interval (the old 5-minute sweep never ran in production for this reason).
+- **Waiting.** No offer possible → `waitingSince` set once per waiting spell with an `ASSIGNMENT_WAITING` log (`metadata.reason`: `no-provider` = nobody eligible, or `providers-busy` = eligible providers all hold another unanswered offer — from this dispatch or an earlier one). Only `no-provider` sends the Telegram alert. Busy providers stay in `loadProviderSnapshot` flagged `busy` so both `autoAssignProvider` (`rankCandidatesWithBusy`) and the pool (`eligibleFor`) can tell the two apart (fixed 2026-12-19; before, a provider busy with another popup produced `no-provider` + an alert). Cleared on assignment.
+- **Pool (added 2026-12-14, design doc §7).** The pool = unassigned `ENTRANCE` complaints created in the last `ASSIGNMENT_WAITING_MAX_AGE_DAYS` (7).
+  - **Rounds.** `Complaint.assignmentRound` (starts at 1) + `assignmentRoundStartedAt` (null = `createdAt`). `ComplaintRejection.round` is the latest round that provider declined in (`recordRejection` reads the complaint's round inside the same transaction).
+  - **Daily release** (`startNewAssignmentRounds`, run by the sweep): once `ASSIGNMENT_POOL_RELEASE_HOUR_IST` (9) has passed, each pooled complaint with a decliner in its current round, whose round started more than `ASSIGNMENT_POOL_MIN_ROUND_MINUTES` (60) before that release, moves to the next round: guarded `updateMany` on `providerId: null` + the old round, `assignmentRoundStartedAt = now`, `waitingSince = null` (so it re-alerts if still nobody), `ASSIGNMENT_ROUND_STARTED` log. The round start moves to now, so each complaint is released at most once a day.
+  - **Matching** (`dispatchUnassignedComplaints` → `dispatchPoolOnce`): up to 100 pooled complaints, oldest first, are ranked against one provider snapshot (`loadProviderSnapshot`: on-duty providers under the cap with no unanswered offer) via the pure `rankForComplaint`, then `matchPool` pairs them: each complaint takes its best free provider, and only if all of them are taken does it re-route an older complaint to that one's next candidate (augmenting path). Result: each provider gets at most one offer, older complaints are never dropped for newer ones, and the number offered is the maximum. Offers carry `metadata.ranking.viaPool: true` and `round`. Each match re-checks `hasPendingOffer` before writing. Calls are coalesced per instance (a call during a run schedules one more pass).
+  - `autoAssignProvider` (single complaint: creation, reject, withdraw) uses the same snapshot ranking and round exclusions and skips a candidate who picked up an offer since the snapshot.
+- All settings are optional config keys (Remote Config or env) with the defaults above.
 
 ---
 
 ### 5.2 Force assignment (admin, added 2026-10-08)
 
-`PATCH /complaint/:id/assign` takes optional `force` (default `false` = the normal flow above). With `force: true` the job is accepted on the provider's behalf: `providerAccepted = true`, `providerAcceptedAt = now`, `assignmentPending = false`, no deadline — so §5.1's deferral and sweep never apply. The provider gets **no** `complaint:assigned` realtime event and **no** data-only `complaint_assigned` push (the two things radix's accept/reject popup/ringer key on) — instead a silent `complaint:updated` refetch plus a plain tray notification ("Job Assigned to You", skipped outside business hours). Customer notifications and the watchtower feed are the same as a normal assignment. Logged as `PROVIDER_ASSIGNED` with `metadata.forced: true` (no `PROVIDER_ACCEPTED` row — the provider didn't accept anything). `rejectAssignment` now 409s once `providerAccepted` is true, so a force-assigned provider can't decline (radix only ever calls it from the pre-accept popup, so normal flows are unaffected). Watchtower: the Reassign popover's "Normal / Force" toggle.
+`PATCH /complaint/:id/assign` takes optional `force` (default `false` = the normal flow above). With `force: true` the job is accepted on the provider's behalf: `providerAccepted = true`, `providerAcceptedAt = now`, no offer deadline — so §5.1's expiry never applies. Force assignment ignores duty status and range. The provider gets **no** `complaint:assigned` realtime event and **no** data-only `complaint_assigned` push (the two things radix's accept/reject popup/ringer key on) — instead a silent `complaint:updated` refetch plus a plain tray notification ("Job Assigned to You"). Customer notifications and the watchtower feed are the same as a normal assignment. Logged as `PROVIDER_ASSIGNED` with `metadata.forced: true` (no `PROVIDER_ACCEPTED` row — the provider didn't accept anything). `rejectAssignment` now 409s once `providerAccepted` is true, so a force-assigned provider can't decline (radix only ever calls it from the pre-accept popup, so normal flows are unaffected). Watchtower: the Reassign popover's "Normal / Force" toggle.
 
 ### 5.3 Job-offer notification tracking (added 2026-11-25)
 
@@ -279,11 +293,16 @@ Several schema fields had **no custom message at all** before this pass and woul
 ### 11.2 Advanced
 - [ ] **`Complaint.deviceId` is never verified against `Complaint.userId`.** Flagged from the device module review and still true here — if a complaint's `deviceId` could ever point at a device belonging to someone other than `Complaint.userId`, nothing in this module catches it. `linkDevice` correctly re-validates ownership against the complaint's customer; `createComplaint` correctly validates against the creator; but there's no invariant check elsewhere (e.g. a data-integrity job) that would catch a device getting reassigned to a different owner after being linked.
 - [ ] **No session/idempotency key on mutation endpoints** — a double-tap on `complete-payment` or `accept` relies entirely on the stage guard (e.g. "must be in PAYMENT") to reject the second call, not an explicit idempotency mechanism. Works today because stage transitions are one-directional, but worth knowing if any endpoint's guard is ever loosened.
-- [ ] **`autoAssignProvider`'s matching is "fewest active complaints," nothing more** — no geography, no rating, no provider tier weighting. Fine for current scale; revisit if provider-side complaints about assignment fairness ever come up.
+- [x] ~~`autoAssignProvider`'s matching is "fewest active complaints," nothing more~~ — replaced 2026-12-07 by duty + distance + jobs-per-day-worked ranking (§5.1).
 
-### 11.3 Business-hours assignment + quote CMS-snapshot (added 2026-09-13)
-- [ ] **Only radix's active foreground transitions trigger a pending-assignment check** — if the provider's app is already in the foreground and simply stays there (never backgrounds/resumes) after a deferred assignment lands, nothing proactively re-polls; the next `AppState` 'active' transition or the sweep's deadline (whichever comes first) is what eventually surfaces or reassigns it.
-- [ ] **Overlapping sweep ticks aren't guarded.** `setInterval` fires every 5 minutes regardless of whether the previous `reassignExpiredPendingAssignments()` run finished — at meaningfully higher complaint volume than today's, two overlapping runs could both pick up the same complaint (the per-row `updateMany` guard, §5.1, prevents a *double* reassignment, but not redundant work). No mutex/lock exists.
+### 11.3 Assignment (updated 2026-12-07) + quote CMS-snapshot (added 2026-09-13)
+- [ ] **After hours, "online" means radix in the foreground.** A provider who backgrounds the app with an offer showing still gets the push and the 5-minute expiry; an ignored offer then counts as a miss. Android's keep-alive service does not count as online.
+- [ ] **Pool dispatch is coalesced per instance only.** Two Vercel instances (e.g. the scheduler call and a provider going on duty) can still match at the same time. `onlyIfUnassigned` stops a double assignment of one complaint, and `hasPendingOffer` narrows the window for one provider getting two offers, but does not close it.
+- [ ] **The sweep needs a scheduler on Vercel** — decided 2026-12-14: cron-job.org, setup in `docs/assignment-sweep-cron.md` (secrets in Remote Config `PROD_/DEV_CRON_SECRET` + local `.env.prod`/`.env.dev`; Vercel env `CRON_SECRET` set on `nexus` + `nexus-dev`). Remaining: deploy, then create the cron-job.org jobs. Nothing expires offers or re-offers waiting complaints in production until something calls `/jobs/assignment-sweep` every minute with `CRON_SECRET` set (Vercel Cron needs a paid plan for per-minute schedules; otherwise an external scheduler). Going on duty still dispatches waiting complaints without it.
+- [ ] **Overlapping sweeps across instances aren't locked.** The per-instance `running` flag stops one process overlapping itself; two Vercel instances can still run at once. Every write is guarded (no double assignment), so the cost is redundant work only.
+- [ ] **Native ringer with the app killed.** When an offer is taken back, radix closes the popup and stops the ringer via `complaint:unassigned` — but only if the JS runtime is alive. With the app fully killed the native ringer keeps going until its own timeout, and a tap on Accept then gets 409.
+- [ ] **Provider location quality.** Range matching uses `currentAddress` coordinates; an address typed by hand in watchtower (not picked from autocomplete) has none and falls back to city-name matching. A provider with no current address at all is never auto-offered complaints that have a location.
+- [ ] **No server-side TIMED_OUT funnel event for an expired offer** — the expiry is on `ComplaintLog` (`ASSIGNMENT_OFFER_EXPIRED`) only, to avoid colliding with the device-reported `TIMED_OUT` (one row per push + event).
 - [ ] **CMS lookup fallback on a deleted/renamed part silently keeps the client's value.** If `fetchPartByDocumentId` 404s (the part was removed/unpublished between the client reading it and submitting), `addQuote` falls back to the client-submitted `name`/`unitPrice` instead of erroring — trades a hard failure for quietly weakening the "server always resolves the true price" guarantee in that one edge case.
 - [ ] **No automated test coverage** for `assignProvider`'s business-hours branch, `claimPendingAssignments`, `reassignExpiredPendingAssignments`, `ComplaintLog` writes, or the CMS price-snapshot/`priceOverridden` logic in `addQuote` — everything in §5.1 and §6.1-6.5 was verified by manual code review only, not by a test file. `provider-assignment.test.ts` still passes because none of its assertions depend on time-of-day or exercise the new fields.
 
@@ -305,6 +324,8 @@ Realtime/Notification/Telegram services are mocked in every complaint test file 
 | `create-complaint.test.ts` | Happy path (with/without device), address/device ownership 404s, validation, ADMIN `customerId` requirement, the multi-device atomic-transaction fix, role gate |
 | `stage-transitions.test.ts` | Legal/illegal transitions, the `APPROVAL→ESTIMATION` non-transition, the `updateStage` ownership fix, ADMIN bypass, `REJECTED` metadata recording, role gate, the curated `stage` message |
 | `provider-assignment.test.ts` | `assign`/`accept`/`reject-assignment`, the reassign-after-reject fix (verified via a short wait on the fire-and-forget task), the "no eligible provider left" case |
+| `simulator/scenarios.test.ts` | §5.1 end to end: every simulator scenario (`nexus/simulator/scenarios/**/*.yaml`, 41 at 2026-12-19) run on simulated time — see `simulator/README.md`, `docs/testing/assignment-test-plan.md` |
+| `assignment-algorithm.test.ts` | §5.1 (46 tests): push hours (IST bounds + wrap, closed app offered in hours, online-only after hours, stale heartbeat, heartbeat dispatches the pool, heartbeat endpoint validation/roles); pool release time, `matchPool` (keep best / re-route / never drop older), dispatch beating greedy, `providers-busy` without alert, decliner skipped this round then re-offered after release (once a day), no release for a fresh decline, earlier decliner ranked last; duty on/off/idempotency/admin/inactive, distance + city filter, open-job cap, one unanswered offer, jobs-per-day ranking + the doc's worked example, offer deadline/expiry/re-offer, auto off-duty after 3 misses, accept-after-expiry, withdraw on off-duty, waiting alert once, backlog spread, sweep endpoint auth |
 | `quote-and-payment.test.ts` | Quote submission + stage-guard, approve/reject responses (incl. zero-amount skip-to-COMPLETED), the WALLET balance-verification fix (sufficient/insufficient/no-wallet), CASH baseline, the curated `approved`/`method` messages |
 | `entry-qr.test.ts` | Generate/validate/request-scan, expiry, wrong token, stage guards, ownership |
 | `device-link-reopen.test.ts` | `linkDevice` ownership (provider/customer/admin paths), the reopen-triggers-auto-assign fix, reopen stage guard |
@@ -328,7 +349,11 @@ src/services/complaint.service.ts       — all business logic: state machine, a
 src/services/wallet.service.ts          — debitCustomerForComplaintPayment (added 2026-09-12), creditProviderEarnings
 src/services/strapi.service.ts          — fetchPartByDocumentId, used by addQuote's CMS price snapshot (§6.2)
 src/services/realtime.service.ts        — emitProviderAssigned's notifyProvider gate (§5.1); emitToAdmin watchtower mirror (§14, 2026-10-06)
-src/jobs/assignmentDeadlineSweep.ts     — 5-minute setInterval driving reassignExpiredPendingAssignments (§5.1)
+src/jobs/assignmentSweep.ts             — runAssignmentSweep + 1-minute setInterval (§5.1)
+src/services/assignment-ranking.service.ts — eligibility + ranking (§5.1)
+src/services/provider-duty.service.ts   — duty switch, sessions, missed offers (§5.1)
+src/routes/jobs.route.ts                — /jobs/assignment-sweep (CRON_SECRET)
+src/utils/background.ts                 — tracked fire-and-forget (emit) + flushBackgroundTasks for tests
 src/types/complaint.types.ts            — Zod schemas (all fields now have user-facing messages) + input/body types
 src/utils/zodError.ts                   — describeZodError, shared with device.service.ts
 prisma/schema.prisma                    — Complaint / Quote / ComplaintLog (§6.5) models
@@ -341,6 +366,42 @@ src/tests/dbHelpers.ts                  — resetAllTestTables, extended for Quo
 ---
 
 ## 14. Change Log
+
+- **2026-12-19** — Assignment simulator + test plan, and a waiting-reason fix:
+  - New `nexus/simulator/` (`yarn sim`): runs YAML scenarios through the real assignment code on a simulated clock and a local `nexus_sim` DB (push/realtime/Telegram recorded, not sent). 41 predefined cases (A–H), also run by Jest (`src/tests/simulator/scenarios.test.ts`). Guide `simulator/README.md`; plan `docs/testing/assignment-test-plan.md`; generated catalog `docs/testing/assignment-test-cases.md` (`yarn sim:catalog`).
+  - Fix found by case A-05: an eligible provider holding another unanswered offer was dropped from the snapshot, so the complaint waited as `no-provider` and admins got a Telegram alert (one per extra complaint in a burst). The snapshot now keeps busy providers flagged; both `autoAssignProvider` and the pool record `providers-busy` (no alert) in that case.
+- **2026-12-19** — Address rules on complaint creation and reopen (see `device.md` change log, same date): both lock the address row before checking it; reopen returns 409 `ADDRESS_ARCHIVED` for an archived address; a paid booking whose address was archived during payment is still created, flagged in its notes.
+
+- **2026-12-19** — Closed complaints keep their address (migration `20261219120000_address_archive_transfer`):
+  - New `Complaint.addressSnapshot` (Json). When a complaint's stage becomes `COMPLETED` or `REJECTED`, the `Complaint_freeze_address` database trigger copies the address fields into it, once. A trigger rather than service code because five paths close a complaint (cancel via `PATCH /:id/stage`, quote rejected, zero-amount quote approved, advance `PAYMENT → COMPLETED`, payment settlement).
+  - On read, the Prisma query extension in `prisma.service.ts` puts the frozen values into the complaint's `address` object (same shape, same `id`), so editing an address no longer rewrites finished jobs. Open complaints still follow edits. Since the 2026-12-19 gaps fix this also covers complaints nested inside any other model's query.
+  - The migration backfills every already-closed complaint with the address as it is today; earlier edits can't be recovered.
+  - **Test DB:** `nexus_test` is built with `prisma db push`, which skips triggers. Install the trigger there once with the "Frozen address" part of the migration SQL (`prisma db execute`), or `address-snapshot.test.ts` fails.
+
+- **2026-12-14** — Lifecycle review fixes (complaint.service.ts, strapi.service.ts):
+  - `PATCH /:id/stage` now only cancels (→ `REJECTED`), plus ADMIN's `ENTRANCE → QR_VALIDATED` QR skip. Every other forward step must go through its own endpoint — it used to allow `PAYMENT → COMPLETED` with no settlement (no cash offset, open UPI QRs still payable), `APPROVAL → IN_PROGRESS` without the customer's approval, and `ESTIMATION → APPROVAL` with no quote (stuck). Write is guarded on the read stage (409).
+  - `linkDevice` refuses COMPLETED/REJECTED complaints and no longer writes back the stage it read (that could revert a just-settled job to PAYMENT and let it be settled twice). `QR_VALIDATED → ESTIMATION` is a guarded write and now logs `STAGE_CHANGED`.
+  - `respondToQuote` claims `APPROVAL` + `PENDING` quote with a guarded write in one transaction (409) — a response racing a cancellation no longer resurrects the job, and a double approve can't record work history twice.
+  - `addQuote` (first submission) moves the stage with a guarded write together with the quote upsert, so it can't revive a REJECTED complaint.
+  - `addQuote` with `priceOverridden` 400s when the price is below the resolved labour (a CASH job would otherwise pay the provider more than the customer paid).
+  - `validateEntryQr` requires `providerAccepted` — scanning in an un-accepted offer took it out of reach of the expiry sweep / duty withdrawal.
+  - `reopenComplaint` checks a new `addressId` belongs to the customer.
+  - `/parts?deviceType=` matches case-insensitively (radix sent `AIR_CONDITIONER`, CMS keys are `air_conditioner`).
+  - Radix: list maps `IN_PROGRESS`; popup label/action follow the real stage; "Accept Job" for un-accepted offers; ApplianceSelect hides already-linked units and Continue advances even when every unit was pre-linked (reopen); listens for `complaint:payment_received`/`payment_failed` (was never-emitted `payment_done`); ApprovedQuote no longer offers "Task Complete" on a completed ₹0 job. Serwise: `IN_PROGRESS` stage handled (was falling back to the Entrance screen with an unusable QR button), reject sends reasons + confirms, detail polls every 10 s while open, expired entry QR can be regenerated, list refreshes on focus.
+- **2026-12-14** — Push hours + online-only offers (design doc §3.6, migration `20261214130000_provider_last_seen`, manual): `ProviderProfile.lastSeenAt`, `POST /me/heartbeat`, config `ASSIGNMENT_PUSH_HOURS_START_IST` (9) / `ASSIGNMENT_PUSH_HOURS_END_IST` (17) / `ASSIGNMENT_ONLINE_WINDOW_SECONDS` (150); pool release default moved 8 → 9 to start with the push hours. Radix: `useOnlineHeartbeat` in `RootStack`. 6 new tests (334 pass).
+- **2026-12-14** — Assignment pool + daily release (`docs/complaint-assignment-algorithm.md` §7, migration `20261214120000_assignment_rounds`, manual on dev then prod, after `20261207120000`):
+  - `Complaint.assignmentRound` / `assignmentRoundStartedAt`, `ComplaintRejection.round`, log event `ASSIGNMENT_ROUND_STARTED`. A decline/miss/withdraw now excludes the provider for the current round only (was: forever), so a complaint every nearby provider declined no longer sits until the 7-day cutoff.
+  - Sweep step `startNewAssignmentRounds`: at `ASSIGNMENT_POOL_RELEASE_HOUR_IST` (default 8, moved to 9 the same day) pooled complaints with a decliner start a new round; earlier decliners are eligible again, ranked last.
+  - `dispatchUnassignedComplaints` is now a pool matching (`matchPool`) over one provider snapshot instead of oldest-first one at a time; ranking split into `loadProviderSnapshot` + pure `rankForComplaint`.
+  - `ASSIGNMENT_WAITING` carries `reason`; the Telegram alert fires only for `no-provider`.
+  - New config keys: `ASSIGNMENT_POOL_RELEASE_HOUR_IST`, `ASSIGNMENT_POOL_MIN_ROUND_MINUTES`. Tests: 10 new (39 in the file), 328 pass.
+- **2026-12-07** — Assignment Phase 1 (`docs/complaint-assignment-algorithm.md`, migration `20261207120000_provider_duty_assignment`, manual on dev then prod):
+  - Removed the 9am-6pm business hours. New provider **duty switch** (`ProviderProfile.isOnDuty`/`dutyChangedAt`/`consecutiveMissedOffers`, `ProviderDutySession`, `DutyActor`), endpoints `GET|PATCH /me/duty`, `GET|PATCH /user/providers/:id/duty`. The migration puts every active provider on duty with an open session and gives open un-accepted `ENTRANCE` offers a 5-minute deadline.
+  - `autoAssignProvider` rewritten: on duty + skill + 15 km / same city + open-job cap + one unanswered offer; ranked by jobs per day worked (7d) → open jobs → oldest last job → distance. `Complaint.waitingSince` + `ASSIGNMENT_WAITING` (one Telegram alert per waiting spell).
+  - Every offer expires after 5 minutes (`assignmentDeadline`); new 1-minute sweep (`runAssignmentSweep`) + `/jobs/assignment-sweep` for Vercel. 3 missed offers in a row → auto off duty. New log events `ASSIGNMENT_OFFER_EXPIRED`, `ASSIGNMENT_OFFER_WITHDRAWN`, `ASSIGNMENT_WAITING`.
+  - Accept/reject are now guarded writes (409 if the offer moved on). `/me/self` and admin provider reads include `isOnDuty`.
+  - New config keys (all optional): `ASSIGNMENT_MAX_DISTANCE_KM`, `ASSIGNMENT_MAX_OPEN_JOBS`, `ASSIGNMENT_OFFER_TIMEOUT_MINUTES`, `ASSIGNMENT_WORKLOAD_WINDOW_DAYS`, `ASSIGNMENT_MISSED_OFFERS_BEFORE_OFF_DUTY`, `ASSIGNMENT_WAITING_MAX_AGE_DAYS`, `CRON_SECRET`.
+  - Tests: `assignment-algorithm.test.ts` (29); fixtures create providers on duty; the test reset now waits for background tasks (`flushBackgroundTasks`). 318 tests pass.
 
 - **2026-11-27** — Schema hardening (migration `20261127120000_schema_hardening`, manual on dev then prod):
   - `Complaint.rejectedProviderIds[]` is replaced by the `ComplaintRejection` table (`complaintId`, `providerId` → `User`, unique per pair). `rejectAssignment` upserts a row, the assignment-deadline sweep writes one inside the same transaction as its guarded `updateMany`, and auto-assign excludes every rejecting provider. Complaint reads return `rejections: [{ providerId, createdAt }]` instead of `rejectedProviderIds`. Existing array entries were migrated (duplicates collapsed; the complaint's `updatedAt` is used as the timestamp since the array kept none).

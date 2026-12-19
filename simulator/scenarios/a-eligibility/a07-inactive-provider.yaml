@@ -1,0 +1,22 @@
+id: A-07
+name: A deactivated provider is never offered, even if on duty
+description: |
+  An admin deactivated this provider's account but their duty switch is still
+  on. They must not get jobs.
+tags: [eligibility]
+start: 2026-12-15 11:00
+
+providers:
+  - name: blocked
+    location: { north: 2 }
+    active: false
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      waiting: no-provider
+      neverOfferedTo: [blocked]

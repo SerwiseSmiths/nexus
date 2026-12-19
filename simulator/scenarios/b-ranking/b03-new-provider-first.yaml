@@ -1,0 +1,23 @@
+id: B-03
+name: A brand-new provider is offered before a busy veteran
+description: |
+  A new provider has 0 jobs per day, so they rank first. The 4-open-jobs limit
+  is what stops them being flooded (see A-04).
+tags: [ranking, fairness]
+start: 2026-12-15 11:00
+
+providers:
+  - name: veteran
+    location: { north: 2 }
+    history: { jobs: 10, daysWorked: 5 }
+  - name: newbie
+    location: { north: 12 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: newbie

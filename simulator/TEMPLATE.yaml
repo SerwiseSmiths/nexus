@@ -1,0 +1,47 @@
+# Copy this file into simulator/scenarios/<area>/ and rename it, e.g.
+#   simulator/scenarios/z-team/z01-my-new-case.yaml
+# Then run it:  yarn sim Z-01
+# Full reference: simulator/README.md
+
+id: Z-01                      # unique; letter = area (see README), number = next free
+name: One sentence saying what must happen
+description: |
+  Why this case matters, in plain words. Mention the bug/ticket if it came
+  from one.
+tags: [team]
+start: 2026-12-15 11:00       # simulated start time, IST (pick a date; weekday doesn't matter)
+
+# settings:                   # optional — override production defaults for this case only
+#   offerTimeoutMinutes: 5
+#   maxDistanceKm: 15
+
+providers:
+  - name: ravi                # short lowercase names read best in the timeline
+    location: { north: 3 }    # km from the centre (Ahmedabad by default)
+    # skills: [air_conditioner]     # default: air_conditioner
+    # onDuty: true                  # default: true
+    # online: true                  # app open? only matters 17:00-09:00. default: true
+    # history: { jobs: 4, daysWorked: 2 }   # last 7 days, for jobs-per-day ranking
+    # openJobs: 1                   # accepted, unfinished jobs now (limit is 4)
+    # autoRespond: { action: accept, afterMinutes: 2 }   # bot: answers every offer itself
+  - name: amit
+    location: { north: 9 }
+
+complaints:
+  - name: c1                  # raised by a `raise:` step below
+    # device: air_conditioner
+    # location: { south: 2 }        # default: the centre
+    # raisedAt: "-10h"              # already waiting before start (then no raise: step)
+    # declinedBy: [ravi]            # declined in an earlier round (needs raisedAt)
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: ravi
+  - advance: 6m               # offers last 5 min; the sweep takes them back at minute 6
+  - expect:
+      - complaint: c1
+        offeredTo: amit
+      - provider: ravi
+        missedOffers: 1

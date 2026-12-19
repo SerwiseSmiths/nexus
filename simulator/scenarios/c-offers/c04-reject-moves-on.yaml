@@ -1,0 +1,36 @@
+id: C-04
+name: A rejected job goes straight to the next provider, never back the same day
+description: |
+  Ravi taps Reject, so Amit is offered the job immediately (no 5-minute wait).
+  Amit then ignores it. When Amit's offer expires, the job is NOT offered
+  back to Ravi — a "no" lasts for the rest of the round (until the next
+  morning's release, see F cases). It waits, and admins are alerted.
+tags: [offers, reject, expiry, rounds]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+  - name: amit
+    location: { north: 9 }
+    autoRespond: ignore
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - reject: ravi
+  - expect:
+      complaint: c1
+      offeredTo: amit
+  - advance: 6m
+  - expect:
+      - complaint: c1
+        offerOrder: [ravi, amit]
+        waiting: no-provider
+      - provider: ravi
+        missedOffers: 0
+      - provider: amit
+        missedOffers: 1
+      - telegramAlerts: 1

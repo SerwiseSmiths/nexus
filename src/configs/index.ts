@@ -49,6 +49,36 @@ const envSchema = z.object({
   // ever missing this key for an environment (dev/prod) — never silently
   // falls back to "no floor at all".
   OTA_MIN_BUNDLE_DATE: z.string().datetime().default('2026-01-01T00:00:00Z'),
+  // Complaint auto-assignment tuning (docs/complaint-assignment-algorithm.md §9).
+  // All optional with defaults, so a missing Remote Config key never blocks boot.
+  ASSIGNMENT_MAX_DISTANCE_KM: z.string().transform(Number).default(15),
+  ASSIGNMENT_MAX_OPEN_JOBS: z.string().transform(Number).default(4),
+  ASSIGNMENT_OFFER_TIMEOUT_MINUTES: z.string().transform(Number).default(5),
+  ASSIGNMENT_WORKLOAD_WINDOW_DAYS: z.string().transform(Number).default(7),
+  ASSIGNMENT_MISSED_OFFERS_BEFORE_OFF_DUTY: z.string().transform(Number).default(3),
+  // Unassigned complaints older than this are left for an admin instead of
+  // being auto-offered when a provider comes on duty.
+  ASSIGNMENT_WAITING_MAX_AGE_DAYS: z.string().transform(Number).default(7),
+  // Daily pool release (docs/complaint-assignment-algorithm.md §7): at this
+  // IST hour, pooled complaints someone declined start a new round, so the
+  // providers who declined them become eligible again (ranked last).
+  ASSIGNMENT_POOL_RELEASE_HOUR_IST: z.string().transform(Number).default(9),
+  // Push hours (IST, [start, end)): inside them every on-duty provider is
+  // offered complaints and gets the push even with the app closed. Outside
+  // them only on-duty providers with the app open (a heartbeat within
+  // ASSIGNMENT_ONLINE_WINDOW_SECONDS) are offered; the rest get waiting
+  // complaints when they open the app. start > end wraps past midnight.
+  ASSIGNMENT_PUSH_HOURS_START_IST: z.string().transform(Number).default(9),
+  ASSIGNMENT_PUSH_HOURS_END_IST: z.string().transform(Number).default(17),
+  ASSIGNMENT_ONLINE_WINDOW_SECONDS: z.string().transform(Number).default(150),
+  // A round that started less than this long before the release time is
+  // left alone until the next day's release (no re-offering a job someone
+  // declined minutes ago).
+  ASSIGNMENT_POOL_MIN_ROUND_MINUTES: z.string().transform(Number).default(60),
+  // Shared secret for POST /jobs/assignment-sweep (an external scheduler or
+  // Vercel Cron sends `Authorization: Bearer <CRON_SECRET>`). Unset disables
+  // that endpoint.
+  CRON_SECRET: z.string().optional(),
 });
 
 export type Config = z.infer<typeof envSchema>;
@@ -135,6 +165,20 @@ export const initializeConfig = async () => {
       serwiseDeployApiKey: parsed.SERWISE_OTA_DEPLOY_API_KEY,
       minBundleDate: parsed.OTA_MIN_BUNDLE_DATE,
     },
+    assignment: {
+      maxDistanceKm:             parsed.ASSIGNMENT_MAX_DISTANCE_KM,
+      maxOpenJobs:               parsed.ASSIGNMENT_MAX_OPEN_JOBS,
+      offerTimeoutMinutes:       parsed.ASSIGNMENT_OFFER_TIMEOUT_MINUTES,
+      workloadWindowDays:        parsed.ASSIGNMENT_WORKLOAD_WINDOW_DAYS,
+      missedOffersBeforeOffDuty: parsed.ASSIGNMENT_MISSED_OFFERS_BEFORE_OFF_DUTY,
+      waitingMaxAgeDays:         parsed.ASSIGNMENT_WAITING_MAX_AGE_DAYS,
+      poolReleaseHourIst:        parsed.ASSIGNMENT_POOL_RELEASE_HOUR_IST,
+      poolMinRoundMinutes:       parsed.ASSIGNMENT_POOL_MIN_ROUND_MINUTES,
+      pushHoursStartIst:         parsed.ASSIGNMENT_PUSH_HOURS_START_IST,
+      pushHoursEndIst:           parsed.ASSIGNMENT_PUSH_HOURS_END_IST,
+      onlineWindowSeconds:       parsed.ASSIGNMENT_ONLINE_WINDOW_SECONDS,
+    },
+    cronSecret: parsed.CRON_SECRET,
   });
 
   return config;

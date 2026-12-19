@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { Role } from '@prisma/client';
 import { UserController } from '@/controllers/user.controller';
+import { ProviderDutyController } from '@/controllers/provider-duty.controller';
 import { auth } from '@/middlewares/auth.middleware';
 import { authorize } from '@/middlewares/authorize.middleware';
 
@@ -239,6 +240,54 @@ router.patch('/providers/:id/bank-account/approve', auth, authorize([Role.ADMIN]
 
 /**
  * @swagger
+ * /user/providers/{id}/duty:
+ *   get:
+ *     summary: A provider's duty status and recent duty sessions (ADMIN)
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *       - in: query
+ *         name: days
+ *         schema: { type: integer, default: 30, maximum: 90 }
+ *         description: How far back to list duty sessions
+ *     responses:
+ *       200: { description: Duty status and sessions }
+ *       404: { description: Provider not found }
+ *   patch:
+ *     summary: Switch a provider on or off duty (ADMIN)
+ *     description: Same effect as the provider's own switch; recorded with the admin as actor.
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [isOnDuty]
+ *             properties:
+ *               isOnDuty: { type: boolean }
+ *     responses:
+ *       200: { description: Provider duty updated }
+ *       400: { description: Validation error, or the provider is inactive }
+ *       404: { description: Provider not found }
+ */
+router.get('/providers/:id/duty', auth, authorize([Role.ADMIN]), ProviderDutyController.getProviderDuty);
+router.patch('/providers/:id/duty', auth, authorize([Role.ADMIN]), ProviderDutyController.setProviderDuty);
+
+/**
+ * @swagger
  * /user/{id}/skills:
  *   patch:
  *     summary: Set a provider's skills (ADMIN)
@@ -351,6 +400,8 @@ router.post('/customers', auth, authorize([Role.ADMIN]), UserController.createCu
  *               lastName:  { type: string }
  *               phoneNo:   { type: string }
  *               email:     { type: string }
+ *               imageBase64:   { type: string, description: New profile picture }
+ *               imageMimeType: { type: string, example: image/jpeg }
  *     responses:
  *       200: { description: Customer updated successfully }
  */
@@ -436,6 +487,7 @@ router.patch('/customers/:id/addresses/:addressId', auth, authorize([Role.ADMIN]
  *     responses:
  *       200: { description: Address archived successfully }
  *       404: { description: Address not found }
+ *       409: { description: A service request is in progress at this address }
  */
 router.patch('/customers/:id/addresses/:addressId/archive', auth, authorize([Role.ADMIN]), UserController.archiveCustomerAddress);
 
@@ -461,5 +513,66 @@ router.patch('/customers/:id/addresses/:addressId/archive', auth, authorize([Rol
  *       404: { description: Address not found }
  */
 router.patch('/customers/:id/addresses/:addressId/restore', auth, authorize([Role.ADMIN]), UserController.restoreCustomerAddress);
+
+/**
+ * @swagger
+ * /user/customers/{id}/addresses/{addressId}/move:
+ *   post:
+ *     summary: Move house for a customer (ADMIN)
+ *     description: >
+ *       Moves the customer's devices from addressId to another of their active addresses, in one
+ *       transaction, and archives addressId as MOVED unless archiveOld is false. Complaints are not moved.
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *       - in: path
+ *         name: addressId
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [toAddressId]
+ *             properties:
+ *               toAddressId: { type: string }
+ *               deviceIds:
+ *                 type: array
+ *                 items: { type: string }
+ *                 description: Devices to move. Omit to move every active device at addressId.
+ *               archiveOld: { type: boolean, default: true }
+ *               note: { type: string, maxLength: 500 }
+ *     responses:
+ *       200: { description: "Moved successfully: { transfer, fromAddress, toAddress }" }
+ *       400: { description: Same address, a device not at this address, or nothing to move }
+ *       404: { description: Address or new address not found }
+ *       409: { description: A service request is in progress at this address or on a selected device }
+ */
+router.post('/customers/:id/addresses/:addressId/move', auth, authorize([Role.ADMIN]), UserController.moveCustomerAddress);
+
+/**
+ * @swagger
+ * /user/customers/{id}/address-transfers:
+ *   get:
+ *     summary: A customer's move-house history (ADMIN)
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Moves fetched successfully }
+ */
+router.get('/customers/:id/address-transfers', auth, authorize([Role.ADMIN]), UserController.getCustomerAddressTransfers);
 
 export default router;

@@ -16,6 +16,33 @@ const coordinate = (min: number, max: number) =>
 export const latitudeSchema  = coordinate(-90, 90);
 export const longitudeSchema = coordinate(-180, 180);
 
+/** Address bodies — shared by the customer's own endpoints and the admin ones. */
+export const createAddressSchema = z.object({
+  title: z.string().optional(),
+  houseNo: z.string().min(1, 'House number is required'),
+  societyName: z.string().min(1, 'Society name is required'),
+  addressLineOne: z.string().optional(),
+  addressLineTwo: z.string().optional(),
+  area: z.string().optional(),
+  pinCode: z.string().optional(),
+  city: z.string().optional(),
+  state: z.string().optional(),
+  country: z.string().optional(),
+  latitude: latitudeSchema.optional(),
+  longitude: longitudeSchema.optional(),
+  directionNote: z.string().optional(),
+});
+
+export const updateAddressSchema = createAddressSchema.partial();
+
+/** Move house: devices from the address in the URL to toAddressId (same customer). */
+export const moveAddressSchema = z.object({
+  toAddressId: z.string({ error: 'toAddressId is required' }).min(1, 'toAddressId is required'),
+  deviceIds: z.array(z.string().min(1)).max(200).optional(),
+  archiveOld: z.boolean().optional(),
+  note: z.string().trim().max(500, 'Note must be 500 characters or fewer').optional(),
+});
+
 // 10 plain digits, no country code/spaces/punctuation — matches the format already
 // assumed everywhere else (TEST_PHONES, HanuOTP normalization). Deliberately not
 // restricted to the [6-9] Indian mobile prefix range: TEST_PHONES includes

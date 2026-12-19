@@ -12,6 +12,9 @@
     "lint": "eslint . --ext .ts",
     "format": "prettier --write \"src/**/*.ts\"",
     "test": "jest",
+    "sim": "ts-node -r tsconfig-paths/register --transpile-only simulator/cli.ts",
+    "sim:catalog": "ts-node -r tsconfig-paths/register --transpile-only simulator/cli.ts --catalog",
+    "sim:ui": "ts-node -r tsconfig-paths/register --transpile-only simulator/ui/server.ts",
     "migrate:generate": "ts-node -r tsconfig-paths/register src/scripts/generateMigration.ts",
     "migrate:deploy:local": "ts-node -r tsconfig-paths/register src/scripts/runMigrations.ts local",
     "migrate:deploy:dev": "ts-node -r tsconfig-paths/register src/scripts/runMigrations.ts development",
@@ -57,6 +60,7 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
+    "@sinonjs/fake-timers": "15.4.0",
     "@types/bcryptjs": "^3.0.0",
     "@types/cookie-parser": "^1.4.10",
     "@types/cors": "^2.8.19",
@@ -86,6 +90,7 @@
     "ts-jest": "^29.4.9",
     "ts-node": "^10.9.2",
     "ts-node-dev": "^2.0.0",
-    "typescript": "^6.0.2"
+    "typescript": "^6.0.2",
+    "yaml": "2.9.0"
   }
 }

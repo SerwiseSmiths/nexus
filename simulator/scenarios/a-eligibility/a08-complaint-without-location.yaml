@@ -1,0 +1,22 @@
+id: A-08
+name: A complaint with no location at all is still offered
+description: |
+  Old or incomplete address: no map pin and no city. nexus can't check
+  distance, so it doesn't strand the complaint — any on-duty provider with the
+  skill can be offered it.
+tags: [eligibility, distance]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 30 }
+
+complaints:
+  - name: c1
+    location: none
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: ravi

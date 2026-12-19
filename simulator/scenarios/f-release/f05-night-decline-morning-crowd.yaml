@@ -1,0 +1,54 @@
+id: F-05
+name: Overnight backlog with yesterday's decliners, released to the morning crew
+description: |
+  Overnight, 4 complaints piled up; the night provider Nikhil declined two of
+  them. At 9:00 the release puts those two in round 2, push hours start, and
+  the whole pool is matched to the morning providers in one pass. Nikhil is
+  only asked about his two again if nobody else is free.
+tags: [release, pool, push-hours, matching]
+start: 2026-12-16 08:55
+
+providers:
+  - name: nikhil
+    location: { north: 2 }
+    online: false
+  - name: asha
+    location: { east: 4 }
+    online: false
+  - name: bala
+    location: { west: 5 }
+    online: false
+  - name: chitra
+    location: { south: 6 }
+    online: false
+
+complaints:
+  - name: n1
+    raisedAt: "2026-12-15 21:00"
+    declinedBy: [nikhil]
+  - name: n2
+    raisedAt: "2026-12-15 23:30"
+    declinedBy: [nikhil]
+  - name: n3
+    raisedAt: "2026-12-16 02:00"
+  - name: n4
+    raisedAt: "2026-12-16 06:15"
+
+steps:
+  - note: "Before 9:00 nobody has the app open, so nothing can be offered"
+  - advance: 2m
+  - expect:
+      - waitingCount: 4
+  - advanceTo: "2026-12-16 09:00"
+  - expect:
+      - complaint: n1
+        round: 2
+      - complaint: n2
+        round: 2
+      - complaint: n1
+        neverOfferedTo: [nikhil]
+      - complaint: n2
+        neverOfferedTo: [nikhil]
+      - waitingCount: 0
+      - provider: nikhil
+        pendingOffer: n3

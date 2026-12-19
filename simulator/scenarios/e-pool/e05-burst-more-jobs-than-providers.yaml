@@ -1,0 +1,46 @@
+id: E-05
+name: A burst of jobs larger than the team spreads out without alert spam
+description: |
+  Five complaints arrive within 2 minutes; three providers are free and accept
+  after 2 minutes. Each provider holds one popup at a time; the rest wait as
+  "providers busy" (no admin alerts), and go out as providers accept.
+  Everything is accepted within a few minutes and every provider gets work.
+tags: [pool, burst, bots, alerts]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    autoRespond: { action: accept, afterMinutes: 2 }
+  - name: amit
+    location: { east: 6 }
+    autoRespond: { action: accept, afterMinutes: 2 }
+  - name: sara
+    location: { south: 8 }
+    autoRespond: { action: accept, afterMinutes: 2 }
+
+complaints:
+  - name: c1
+  - name: c2
+  - name: c3
+  - name: c4
+  - name: c5
+
+steps:
+  - raise: [c1, c2, c3]
+  - advance: 1m
+  - raise: [c4, c5]
+  - expect:
+      - complaint: c4
+        waiting: providers-busy
+      - telegramAlerts: 0
+  - advance: 10m
+  - expect:
+      - waitingCount: 0
+      - telegramAlerts: 0
+      - provider: ravi
+        accepted: 2
+      - provider: amit
+        accepted: 2
+      - provider: sara
+        accepted: 1

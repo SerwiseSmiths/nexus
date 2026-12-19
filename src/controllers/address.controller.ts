@@ -1,28 +1,10 @@
 import { Response, NextFunction, Request } from "express";
-import { z } from "zod";
 import { AuthRequest } from "../middlewares/auth.middleware";
 import { AddressService } from "../services/address.service";
 import { autocompleteAddress, placeDetails, reverseGeocodeAddress } from "../services/geocode.service";
 import { ApiResponse } from "../utils/apiResponse";
-import { latitudeSchema, longitudeSchema } from "@/utils/validators";
-
-const createSchema = z.object({
-  title: z.string().optional(),
-  houseNo: z.string().min(1, "House number is required"),
-  societyName: z.string().min(1, "Society name is required"),
-  addressLineOne: z.string().optional(),
-  addressLineTwo: z.string().optional(),
-  area: z.string().optional(),
-  pinCode: z.string().optional(),
-  city: z.string().optional(),
-  state: z.string().optional(),
-  country: z.string().optional(),
-  latitude: latitudeSchema.optional(),
-  longitude: longitudeSchema.optional(),
-  directionNote: z.string().optional(),
-});
-
-const updateSchema = createSchema.partial();
+import { AddressArchiveReason } from "@prisma/client";
+import { createAddressSchema, latitudeSchema, longitudeSchema, moveAddressSchema, updateAddressSchema } from "@/utils/validators";
 
 export class AddressController {
   static async reverseGeocode(req: Request, res: Response, next: NextFunction) {
@@ -58,7 +40,14 @@ export class AddressController {
       if (!input || input.trim().length < 3) {
         return ApiResponse.success(res, 200, "Too short", { predictions: [] });
       }
-      const predictions = await autocompleteAddress(input);
+      // Optional: rank results around the caller's map position
+      const lat = latitudeSchema.safeParse(req.query.lat);
+      const lng = longitudeSchema.safeParse(req.query.lng);
+      const near =
+        lat.success && lng.success && lat.data !== undefined && lng.data !== undefined
+          ? { lat: lat.data, lng: lng.data }
+          : undefined;
+      const predictions = await autocompleteAddress(input.trim(), near);
       return ApiResponse.success(res, 200, "Predictions fetched", { predictions });
     } catch (error) {
       next(error);
@@ -67,7 +56,7 @@ export class AddressController {
 
   static async create(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const parsed = createSchema.safeParse(req.body);
+      const parsed = createAddressSchema.safeParse(req.body);
       if (!parsed.success) {
         return ApiResponse.error(res, 400, parsed.error.issues[0].message);
       }
@@ -103,7 +92,7 @@ export class AddressController {
 
   static async update(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const parsed = updateSchema.safeParse(req.body);
+      const parsed = updateAddressSchema.safeParse(req.body);
       if (!parsed.success) {
         return ApiResponse.error(res, 400, parsed.error.issues[0].message);
       }
@@ -114,6 +103,73 @@ export class AddressController {
         return ApiResponse.error(res, 404, "Address not found");
       }
       return ApiResponse.success(res, 200, "Address updated successfully", { address });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** The customer's old homes (archived as MOVED or ARCHIVED). */
+  static async getPrevious(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const addresses = await AddressService.getPreviousByUser(req.user!.id);
+      return ApiResponse.success(res, 200, "Previous addresses fetched successfully", { addresses });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async archive(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const address = await AddressService.delete(req.params.id as string, req.user!.id, AddressArchiveReason.ARCHIVED);
+      if (!address) {
+        return ApiResponse.error(res, 404, "Address not found");
+      }
+      return ApiResponse.success(res, 200, "Address archived successfully", { address });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async restore(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const address = await AddressService.restore(req.params.id as string, req.user!.id);
+      if (!address) {
+        return ApiResponse.error(res, 404, "Address not found");
+      }
+      return ApiResponse.success(res, 200, "Address restored successfully", { address });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** Move house: devices from the address in the URL to toAddressId. */
+  static async move(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const parsed = moveAddressSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return ApiResponse.error(res, 400, parsed.error.issues[0].message);
+      }
+
+      const result = await AddressService.moveHouse({
+        userId:        req.user!.id,
+        fromAddressId: req.params.id as string,
+        toAddressId:   parsed.data.toAddressId,
+        deviceIds:     parsed.data.deviceIds,
+        archiveOld:    parsed.data.archiveOld ?? true,
+        note:          parsed.data.note,
+        actorId:       req.user!.id,
+        actorRole:     req.user!.role,
+      });
+      return ApiResponse.success(res, 200, "Moved successfully", result);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getTransfers(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const transfers = await AddressService.getTransfersByUser(req.user!.id);
+      return ApiResponse.success(res, 200, "Moves fetched successfully", { transfers });
     } catch (error) {
       next(error);
     }

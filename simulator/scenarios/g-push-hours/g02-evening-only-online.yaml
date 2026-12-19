@@ -1,0 +1,25 @@
+id: G-02
+name: After 17:00 — only providers with the app open are offered
+description: |
+  At 20:00, Ravi is nearer but his app is closed; Amit has the app open. Only
+  Amit is offered the job.
+tags: [push-hours, online]
+start: 2026-12-15 20:00
+
+providers:
+  - name: ravi
+    location: { north: 2 }
+    online: false
+  - name: amit
+    location: { north: 10 }
+    online: true
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: amit
+      neverOfferedTo: [ravi]

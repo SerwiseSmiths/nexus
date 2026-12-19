@@ -1,0 +1,25 @@
+id: C-03
+name: Answering an offer resets the missed-offer count
+description: |
+  Ravi had missed 2 offers in a row. He accepts the next one, so the count
+  goes back to 0 — a later miss starts a fresh run of 3.
+tags: [offers, missed-offers]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+    missedOffers: 2
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - accept: ravi
+  - expect:
+      - complaint: c1
+        assignedTo: ravi
+      - provider: ravi
+        missedOffers: 0
+        onDuty: true

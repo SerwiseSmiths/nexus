@@ -1,0 +1,26 @@
+id: A-02
+name: Without map pins, only providers in the same city are offered
+description: |
+  The customer's address has a city but no map pin (typed by hand, not picked
+  from the map). Distance can't be measured, so nexus falls back to matching
+  the city name (case and spaces don't matter). The Surat provider must never
+  get it.
+tags: [eligibility, distance, city]
+start: 2026-12-15 11:00
+
+providers:
+  - name: surat
+    location: { city: Surat }
+  - name: local
+    location: { city: " ahmedabad " }
+
+complaints:
+  - name: c1
+    location: { city: Ahmedabad }
+
+steps:
+  - raise: c1
+  - expect:
+      complaint: c1
+      offeredTo: local
+      neverOfferedTo: [surat]

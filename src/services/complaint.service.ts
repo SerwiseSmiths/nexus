@@ -6,6 +6,7 @@ import { config } from '@/configs';
 import prisma from '@/services/prisma.service';
 import { ApiError } from '@/utils/apiResponse';
 import { logger } from '@/utils/logger';
+import { runInBackground } from '@/utils/background';
 import { describeZodError } from '@/utils/zodError';
 import { withSerializableRetry } from '@/utils/serializableRetry';
 import { toPaise, toRupees } from '@/utils/money';
@@ -18,6 +19,17 @@ import { WalletService } from '@/services/wallet.service';
 import { RazorpayQrService } from '@/services/razorpay-qr.service';
 import { StrapiService } from '@/services/strapi.service';
 import { DeviceTypeGroupService } from '@/services/device-type-group.service';
+import { AddressService } from '@/services/address.service';
+import {
+  AssignmentRankingService,
+  getAssignmentSettings,
+  isWithinPushHours,
+  latestPoolRelease,
+  eligibleFor,
+  matchPool,
+  type PoolEntry,
+  type RankedCandidate,
+} from '@/services/assignment-ranking.service';
 import { DEVICE_KEY_TO_TYPE, DEVICE_META_VALIDATORS, type DeviceKey } from '@/types/device.types';
 import type {
   CreateComplaintInput,
@@ -33,6 +45,7 @@ import type {
   SettleViaUpiQrInput,
   ComplaintPaymentQr,
   RequestedDevice,
+  AssignmentRanking,
 } from '@/types/complaint.types';
 
 // ---------------------------------------------------------------------------
@@ -142,42 +155,14 @@ function generateQrExpiry(): Date {
 }
 
 // ---------------------------------------------------------------------------
-// Job-assignment business hours (9am-6pm IST) — the full-screen "New Job"
-// popup is only shown to a provider inside this window. IST has a fixed
-// UTC+5:30 offset (no DST), so shifting by a constant ms value and reading
-// the UTC getters back off the shifted Date gives IST wall-clock components
-// without needing Intl/timezone-database parsing.
-//
-// Enforced in PRODUCTION only — dev/local/test environments allow the
-// popup at any time so testing (and demoing) isn't gated by the clock.
+// Job offers — there are no business hours. Whether a provider gets offers is
+// decided only by their duty switch (ProviderProfile.isOnDuty, see
+// docs/complaint-assignment-algorithm.md). An un-accepted offer expires after
+// the configured timeout and the assignment sweep moves it on.
 // ---------------------------------------------------------------------------
 
-const BUSINESS_HOURS_START = 9;
-const BUSINESS_HOURS_END = 18;
-const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-
-function istParts(date: Date): { year: number; month: number; day: number; hour: number } {
-  const shifted = new Date(date.getTime() + IST_OFFSET_MS);
-  return {
-    year:  shifted.getUTCFullYear(),
-    month: shifted.getUTCMonth(),
-    day:   shifted.getUTCDate(),
-    hour:  shifted.getUTCHours(),
-  };
-}
-
-function isWithinBusinessHours(date: Date = new Date()): boolean {
-  if (process.env.NODE_ENV !== 'production') return true;
-  const { hour } = istParts(date);
-  return hour >= BUSINESS_HOURS_START && hour < BUSINESS_HOURS_END;
-}
-
-// Deadline for a provider to open the app and see a deferred assignment
-// popup before it's handed to a different provider — end of the next
-// calendar day's business window (IST), giving them a full day to check in.
-function nextAssignmentDeadline(date: Date = new Date()): Date {
-  const { year, month, day } = istParts(date);
-  return new Date(Date.UTC(year, month, day + 1, BUSINESS_HOURS_END, 0) - IST_OFFSET_MS);
+function offerDeadline(from: Date = new Date()): Date {
+  return new Date(from.getTime() + getAssignmentSettings().offerTimeoutMinutes * 60 * 1000);
 }
 
 // `Promise.resolve().then(fn)` (not a bare `fn()`) so a synchronous throw
@@ -246,28 +231,85 @@ function assignmentPushDetails(complaint: ComplaintWithRelations): Record<string
   return Object.fromEntries(Object.entries(details).filter(([, v]) => v));
 }
 
-// A provider turned down (or let expire) this complaint's assignment.
-// Idempotent: a provider who rejects the same job twice keeps one row.
+// A provider turned down (or let expire) this complaint's assignment, in the
+// complaint's current round (docs/complaint-assignment-algorithm.md §7).
+// Idempotent: one row per provider, carrying the latest round they declined.
 async function recordRejection(tx: Prisma.TransactionClient, complaintId: string, providerId: string): Promise<void> {
+  const { assignmentRound: round } = await tx.complaint.findUniqueOrThrow({
+    where:  { id: complaintId },
+    select: { assignmentRound: true },
+  });
   await tx.complaintRejection.upsert({
     where:  { complaintId_providerId: { complaintId, providerId } },
-    create: { complaintId, providerId },
-    update: { isDeleted: false },
+    create: { complaintId, providerId, round },
+    update: { isDeleted: false, round },
   });
 }
 
-async function rejectedProviderIdsFor(complaintId: string): Promise<string[]> {
+// Any answer to an offer (accept or reject) breaks a run of missed offers.
+async function resetMissedOffers(providerId: string): Promise<void> {
+  await prisma.providerProfile.updateMany({
+    where: { userId: providerId, consecutiveMissedOffers: { gt: 0 } },
+    data:  { consecutiveMissedOffers: 0 },
+  });
+}
+
+interface RoundExclusions {
+  /** Declined/ignored/withdrawn in the current round: not offered again this round. */
+  excludeIds:        string[];
+  /** Declined in an earlier round: eligible again, ranked last. */
+  declinedBeforeIds: string[];
+}
+
+function splitRejections(rows: { providerId: string; round: number }[], currentRound: number): RoundExclusions {
+  const excludeIds: string[] = [];
+  const declinedBeforeIds: string[] = [];
+  for (const row of rows) (row.round >= currentRound ? excludeIds : declinedBeforeIds).push(row.providerId);
+  return { excludeIds, declinedBeforeIds };
+}
+
+async function roundExclusionsFor(complaintId: string, currentRound: number): Promise<RoundExclusions> {
   const rows = await prisma.complaintRejection.findMany({
     where:  { complaintId, isDeleted: false },
-    select: { providerId: true },
+    select: { providerId: true, round: true },
   });
-  return rows.map((r) => r.providerId);
+  return splitRejections(rows, currentRound);
 }
 
+// Each provider holds at most one unanswered offer (§6 rule 7). Re-checked
+// right before an auto-offer is written, since the ranking snapshot can be a
+// moment old and another dispatch may have offered them something since.
+async function hasPendingOffer(providerId: string): Promise<boolean> {
+  const pending = await prisma.complaint.count({
+    where: { providerId, providerAccepted: false, stage: ComplaintStage.ENTRANCE, isDeleted: false },
+  });
+  return pending > 0;
+}
+
+function rankingMetadata(candidate: RankedCandidate, candidateCount: number, round: number): AssignmentRanking {
+  return {
+    candidateCount,
+    round,
+    declinedBefore: candidate.declinedBefore,
+    jobsInWindow:   candidate.jobsInWindow,
+    daysWorked:     candidate.daysWorked,
+    jobsPerDay:     Math.round(candidate.jobsPerDay * 100) / 100,
+    openJobs:       candidate.openJobs,
+    distanceKm:     candidate.distanceKm != null ? Math.round(candidate.distanceKm * 10) / 10 : null,
+    matchedBy:      candidate.matchedBy,
+    onlineOnly:     !isWithinPushHours(new Date(), getAssignmentSettings()),
+  };
+}
+
+// Pool dispatch is coalesced per instance: a call while one is running just
+// asks for one more pass afterwards (a provider went on duty mid-run), so
+// two passes never compute matchings against each other.
+const POOL_DISPATCH_LIMIT = 100;
+let poolDispatch: Promise<void> | null = null;
+let poolDispatchAgain = false;
+
 function emit(fn: () => Promise<unknown>): void {
-  Promise.resolve()
-    .then(fn)
-    .catch((err) => logger.error('[Complaint] Background task failed:', err));
+  runInBackground('Complaint', fn);
 }
 
 // Writes one row to the complaint's audit timeline. Always awaited inline
@@ -377,18 +419,16 @@ export class ComplaintService {
   // complaint. Actual Device rows don't need to exist yet; requestedDevices
   // records what was asked for until a provider identifies real units
   // on-site (see linkDevice).
-  static async createComplaint({
-    userId,
-    title,
-    notes,
-    addressId,
-    requestedDevices,
-  }: CreateComplaintInput): Promise<ComplaintWithRelations[]> {
-    const address = await prisma.address.findFirst({
-      where: { id: addressId, userId, isDeleted: false },
-    });
-    if (!address) throw new ApiError(404, 'Address not found');
-
+  static async createComplaint(
+    { userId, title, notes, addressId, requestedDevices }: CreateComplaintInput,
+    options: {
+      // Only for a booking already paid for (PaymentService): the address was
+      // active when the customer paid, so a ticket is still created if they
+      // archived it since — the money must never be taken without a booking.
+      // The ticket's notes flag it for admins (they reach Telegram too).
+      allowArchivedAddress?: boolean;
+    } = {},
+  ): Promise<ComplaintWithRelations[]> {
     // Resolve every requested device to its group up front — throw before
     // creating anything if any deviceKey is unknown (same all-or-nothing
     // principle as the old per-device-id validation).
@@ -403,23 +443,42 @@ export class ComplaintService {
       byGroup.set(group.id, existing);
     }
 
-    // All-or-nothing: every complaint in the batch commits together.
-    const complaints = await prisma.$transaction(
-      Array.from(byGroup.entries()).map(([groupId, items]) =>
-        prisma.complaint.create({
+    // All-or-nothing: every complaint in the batch commits together. The
+    // address row is locked first (same lock as archive/move), so the address
+    // can't be archived between this check and the insert.
+    const complaints = await prisma.$transaction(async (tx) => {
+      await AddressService.lockAddress(tx, addressId);
+      const address = await tx.address.findFirst({ where: { id: addressId, userId } });
+      if (!address || (address.isDeleted && !options.allowArchivedAddress)) {
+        throw new ApiError(404, 'Address not found');
+      }
+
+      let ticketNotes = notes ?? null;
+      if (address.isDeleted) {
+        logger.warn('[Complaint] Paid booking created on an archived address', { userId, addressId });
+        ticketNotes = [
+          '⚠ Booked for an address the customer removed before payment completed. Confirm the address with them before visiting.',
+          ticketNotes,
+        ].filter(Boolean).join('\n');
+      }
+
+      const created: ComplaintWithRelations[] = [];
+      for (const [groupId, items] of byGroup.entries()) {
+        created.push(await tx.complaint.create({
           data: {
             userId,
             title,
-            notes:     notes ?? null,
+            notes:     ticketNotes,
             addressId,
             groupId,
             requestedDevices: items as unknown as Prisma.InputJsonValue,
             stage:     ComplaintStage.ENTRANCE,
           },
           include: COMPLAINT_INCLUDE,
-        }),
-      ),
-    );
+        }));
+      }
+      return created;
+    });
 
     // Side effects only fire once the whole batch is durably committed.
     for (const complaint of complaints) {
@@ -448,64 +507,235 @@ export class ComplaintService {
 
   // ─── Auto-assign ──────────────────────────────────────────────────────────
 
-  static async autoAssignProvider(complaintId: string, excludeIds: string[]): Promise<void> {
+  // Offers ONE unassigned complaint to its best eligible provider — used when
+  // a complaint is raised, rejected or its offer withdrawn (see
+  // assignment-ranking.service.ts). Providers who declined, ignored or had it
+  // withdrawn in the CURRENT round are skipped, on top of `excludeIds`;
+  // earlier-round decliners are eligible but ranked last. With nobody
+  // eligible it joins the pool (waiting), which dispatchUnassignedComplaints
+  // works through. Returns true when an offer was made.
+  static async autoAssignProvider(complaintId: string, excludeIds: string[] = []): Promise<boolean> {
     const complaint = await prisma.complaint.findFirst({
       where: { id: complaintId, isDeleted: false },
-      include: { group: true },
+      include: {
+        group:   true,
+        address: { select: { latitude: true, longitude: true, city: true } },
+      },
     });
     if (!complaint) {
       logger.warn('[Complaint] autoAssignProvider called for missing complaint', { complaintId });
-      return;
+      return false;
     }
+    // Already offered/assigned (a concurrent dispatch got there first), or no
+    // longer something a provider can be offered.
+    if (complaint.providerId || complaint.stage !== ComplaintStage.ENTRANCE) return false;
 
-    // A provider is eligible only if their skillGroups cover this complaint's
-    // entire device-type group. If the complaint has no group yet (shouldn't
-    // normally happen — createComplaint always sets one), fall back to
-    // matching any active provider rather than blocking assignment.
-    const groupId = complaint.groupId;
-
-    const providers = await prisma.user.findMany({
-      where: {
-        role:      Role.PROVIDER,
-        isActive:  true,
-        isDeleted: false,
-        id: excludeIds.length > 0 ? { notIn: excludeIds } : undefined,
-        ...(groupId && { providerProfile: { skillGroups: { some: { id: groupId } } } }),
-      },
-      include: {
-        _count: {
-          select: {
-            complaintsAsProvider: {
-              where: {
-                stage:     { notIn: [ComplaintStage.COMPLETED, ComplaintStage.REJECTED] },
-                isDeleted: false,
-              },
-            },
-          },
-        },
-      },
-    });
-
-    if (providers.length === 0) {
-      logger.warn('[Complaint] No skill-matching providers found for auto-assign', {
-        complaintId, groupId, excludeIds,
-      });
-      // Leave the complaint unassigned rather than assigning a provider without
-      // the matching skill — flag admins so they can assign one manually.
-      emit(() => TelegramService.notifyNoProviderMatch(complaint, complaint.group?.name ?? null));
-      return;
-    }
-
-    // Pick provider with fewest active complaints (basic load balancing)
-    const best = providers.reduce((a, b) =>
-      a._count.complaintsAsProvider <= b._count.complaintsAsProvider ? a : b,
+    const round = await roundExclusionsFor(complaintId, complaint.assignmentRound);
+    const excluded = Array.from(new Set([...excludeIds, ...round.excludeIds]));
+    const { ranked, busyCount } = await AssignmentRankingService.rankCandidatesWithBusy(
+      complaint, excluded, new Date(), round.declinedBeforeIds,
     );
 
-    logger.info('[Complaint] Auto-assigning provider', {
-      complaintId, providerId: best.id, groupId, candidateCount: providers.length,
+    if (ranked.length === 0) {
+      // Eligible providers who are only busy with another offer will free up
+      // on their own — no admin alert for that.
+      await ComplaintService.markWaiting(complaint, busyCount > 0 ? 'providers-busy' : 'no-provider', excluded.length);
+      return false;
+    }
+
+    for (const candidate of ranked) {
+      // The snapshot can be a moment old — skip anyone offered something since.
+      if (await hasPendingOffer(candidate.providerId)) continue;
+      logger.info('[Complaint] Auto-assigning provider', {
+        complaintId, providerId: candidate.providerId, candidateCount: ranked.length, round: complaint.assignmentRound,
+      });
+      const assigned = await ComplaintService.assignProvider({
+        complaintId,
+        providerId:       candidate.providerId,
+        onlyIfUnassigned: true,
+        ranking:          rankingMetadata(candidate, ranked.length, complaint.assignmentRound),
+      });
+      return assigned !== null;
+    }
+    await ComplaintService.markWaiting(complaint, 'providers-busy', excluded.length);
+    return false;
+  }
+
+  // The complaint joins the pool: nobody can be offered it right now.
+  //   'no-provider'    — nobody eligible at all (off duty, out of range, at
+  //                      the open-job cap, or declined this round);
+  //   'providers-busy' — eligible providers exist, but each already holds an
+  //                      unanswered offer (e.g. an older pooled complaint).
+  // Recorded once per waiting spell (waitingSince null → set). Admins get a
+  // Telegram alert only for 'no-provider' — 'providers-busy' clears itself as
+  // offers are answered.
+  private static async markWaiting(
+    complaint: Complaint & { group: { name: string } | null },
+    reason: 'no-provider' | 'providers-busy',
+    excludedCount: number,
+  ): Promise<void> {
+    const { count } = await prisma.complaint.updateMany({
+      where: { id: complaint.id, waitingSince: null, providerId: null },
+      data:  { waitingSince: new Date() },
+    });
+    if (count === 0) return;
+
+    logger.warn('[Complaint] Complaint is waiting in the pool', {
+      complaintId: complaint.id, groupId: complaint.groupId, reason, excludedCount,
+    });
+    await logComplaintEvent({
+      complaintId: complaint.id,
+      event:       'ASSIGNMENT_WAITING',
+      metadata:    { reason, round: complaint.assignmentRound, excludedProviderCount: excludedCount },
+    });
+    if (reason === 'no-provider') {
+      emit(() => TelegramService.notifyNoProviderMatch(complaint, complaint.group?.name ?? null));
+    }
+  }
+
+  // Pool dispatch (docs/complaint-assignment-algorithm.md §7). Offers every
+  // unassigned complaint in the pool at once, as a matching: each free
+  // on-duty provider gets at most one offer, older complaints have priority,
+  // and as many complaints as possible are offered (see matchPool). Called
+  // when a provider goes on duty and by the sweep (after expiring offers and
+  // starting the day's new rounds). Coalesced per instance.
+  static async dispatchUnassignedComplaints(): Promise<void> {
+    if (poolDispatch) {
+      poolDispatchAgain = true;
+      return poolDispatch;
+    }
+    poolDispatch = (async () => {
+      try {
+        do {
+          poolDispatchAgain = false;
+          await ComplaintService.dispatchPoolOnce();
+        } while (poolDispatchAgain);
+      } finally {
+        poolDispatch = null;
+      }
+    })();
+    return poolDispatch;
+  }
+
+  private static async dispatchPoolOnce(now: Date = new Date()): Promise<{ offered: number; waiting: number }> {
+    const settings = getAssignmentSettings();
+    const createdAfter = new Date(now.getTime() - settings.waitingMaxAgeDays * 24 * 60 * 60 * 1000);
+    const pool = await prisma.complaint.findMany({
+      where: {
+        providerId: null,
+        isDeleted:  false,
+        stage:      ComplaintStage.ENTRANCE,
+        createdAt:  { gte: createdAfter },
+      },
+      orderBy: { createdAt: 'asc' }, // oldest = highest priority
+      include: {
+        group:      true,
+        address:    { select: { latitude: true, longitude: true, city: true } },
+        rejections: { where: { isDeleted: false }, select: { providerId: true, round: true } },
+      },
+      take: POOL_DISPATCH_LIMIT,
+    });
+    if (pool.length === 0) return { offered: 0, waiting: 0 };
+
+    const snapshot = await AssignmentRankingService.loadProviderSnapshot(now);
+    const eligible = pool.map((complaint) => eligibleFor(
+      snapshot,
+      complaint,
+      splitRejections(complaint.rejections, complaint.assignmentRound),
+      settings.maxDistanceKm,
+    ));
+    const entries: PoolEntry[] = pool.map((complaint, index) => ({
+      complaintId: complaint.id,
+      candidates:  eligible[index].filter((c) => !c.busy),
+    }));
+    const matches = matchPool(entries);
+
+    let offered = 0;
+    let waiting = 0;
+    for (const [index, complaint] of pool.entries()) {
+      const { candidates } = entries[index];
+      const match = matches.get(complaint.id);
+      try {
+        if (match && !(await hasPendingOffer(match.providerId))) {
+          const assigned = await ComplaintService.assignProvider({
+            complaintId:      complaint.id,
+            providerId:       match.providerId,
+            onlyIfUnassigned: true,
+            ranking: { ...rankingMetadata(match, candidates.length, complaint.assignmentRound), viaPool: true },
+          });
+          // null = someone else assigned it in the meantime; nothing to do.
+          if (assigned) offered += 1;
+          continue;
+        }
+        waiting += 1;
+        const excludedCount = complaint.rejections.filter((r) => r.round >= complaint.assignmentRound).length;
+        // Nobody eligible at all → 'no-provider' (alerts admins). Eligible
+        // providers exist but each holds an offer (from this pass or an
+        // earlier one) → 'providers-busy'.
+        const anyEligible = eligible[index].length > 0;
+        await ComplaintService.markWaiting(complaint, anyEligible ? 'providers-busy' : 'no-provider', excludedCount);
+      } catch (err) {
+        logger.error('[Complaint] pool dispatch failed for complaint', { complaintId: complaint.id, err });
+      }
+    }
+    if (offered > 0 || waiting > 0) {
+      logger.info('[Complaint] Pool dispatched', { poolSize: pool.length, freeProviders: snapshot.length, offered, waiting });
+    }
+    return { offered, waiting };
+  }
+
+  // Daily pool release (§7). At the release hour (IST), every pooled
+  // complaint that someone declined in its current round starts a new round:
+  // those providers become eligible again (ranked last) and the complaint
+  // re-alerts admins if it still finds nobody. A round that began less than
+  // poolMinRoundMinutes before the release waits for the next day's release.
+  // Run by the sweep; once per complaint per day, because the round's start
+  // moves to now. Returns how many rounds were started.
+  static async startNewAssignmentRounds(now: Date = new Date()): Promise<number> {
+    const settings = getAssignmentSettings();
+    const release = latestPoolRelease(now, settings.poolReleaseHourIst);
+    const startedBefore = new Date(release.getTime() - settings.poolMinRoundMinutes * 60 * 1000);
+    const createdAfter = new Date(now.getTime() - settings.waitingMaxAgeDays * 24 * 60 * 60 * 1000);
+
+    const due = await prisma.complaint.findMany({
+      where: {
+        providerId: null,
+        isDeleted:  false,
+        stage:      ComplaintStage.ENTRANCE,
+        createdAt:  { gte: createdAfter },
+        rejections: { some: { isDeleted: false } },
+        OR: [
+          { assignmentRoundStartedAt: { lt: startedBefore } },
+          { assignmentRoundStartedAt: null, createdAt: { lt: startedBefore } },
+        ],
+      },
+      select: {
+        id:              true,
+        assignmentRound: true,
+        rejections:      { where: { isDeleted: false }, select: { round: true } },
+      },
+      take: POOL_DISPATCH_LIMIT,
     });
 
-    await ComplaintService.assignProvider({ complaintId, providerId: best.id });
+    let started = 0;
+    for (const complaint of due) {
+      const declinedThisRound = complaint.rejections.filter((r) => r.round >= complaint.assignmentRound).length;
+      if (declinedThisRound === 0) continue; // nobody to make eligible again
+      const nextRound = complaint.assignmentRound + 1;
+      const { count } = await prisma.complaint.updateMany({
+        where: { id: complaint.id, providerId: null, assignmentRound: complaint.assignmentRound },
+        data:  { assignmentRound: nextRound, assignmentRoundStartedAt: now, waitingSince: null },
+      });
+      if (count === 0) continue;
+      started += 1;
+      await logComplaintEvent({
+        complaintId: complaint.id,
+        event:       'ASSIGNMENT_ROUND_STARTED',
+        metadata:    { round: nextRound, declinedLastRound: declinedThisRound },
+      });
+    }
+    if (started > 0) logger.info('[Complaint] Pool release: new assignment rounds started', { started });
+    return started;
   }
 
   // ─── Read ─────────────────────────────────────────────────────────────────
@@ -585,9 +815,29 @@ export class ComplaintService {
       );
     }
 
+    // Every forward step except the admin's "skip QR" has its own endpoint that
+    // does the real work (linkDevice, addQuote, respondToQuote, completeService,
+    // settlePayment). Letting this generic endpoint jump them skipped that work:
+    // PAYMENT → COMPLETED here closed a job without settling it (no cash offset,
+    // open UPI QRs left payable), APPROVAL → IN_PROGRESS skipped the customer's
+    // approval, ESTIMATION → APPROVAL left a quote-less job stuck. So this
+    // endpoint only cancels (→ REJECTED) — plus ADMIN's ENTRANCE → QR_VALIDATED.
+    const isAdminQrSkip =
+      requesterRole === Role.ADMIN &&
+      complaint.stage === ComplaintStage.ENTRANCE &&
+      stage === ComplaintStage.QR_VALIDATED;
+    if (stage !== ComplaintStage.REJECTED && !isAdminQrSkip) {
+      throw new ApiError(
+        400,
+        `Use the dedicated action to move from ${complaint.stage} to ${stage}`,
+      );
+    }
+
     const oldStage = complaint.stage;
-    const updated = await prisma.complaint.update({
-      where: { id: complaintId },
+    // Guarded on the stage we just read, so a concurrent transition (e.g. a
+    // payment settling) can't be overwritten by this one.
+    const { count } = await prisma.complaint.updateMany({
+      where: { id: complaintId, stage: oldStage, isDeleted: false },
       data: {
         stage,
         ...(stage === ComplaintStage.REJECTED && {
@@ -596,6 +846,12 @@ export class ComplaintService {
           rejectedBy:      updatedById,
         }),
       },
+    });
+    if (count === 0) {
+      throw new ApiError(409, 'This complaint changed in the meantime. Refresh and try again.');
+    }
+    const updated = await prisma.complaint.findUniqueOrThrow({
+      where: { id: complaintId },
       include: COMPLAINT_INCLUDE,
     });
 
@@ -637,7 +893,13 @@ export class ComplaintService {
 
   // ─── Provider Assignment ──────────────────────────────────────────────────
 
-  static async assignProvider({ complaintId, providerId, actorId, actorRole, force = false }: AssignProviderInput) {
+  // `onlyIfUnassigned` (auto-assignment): the write only happens while the
+  // complaint still has no provider, so two concurrent dispatches (sweep +
+  // a provider going on duty) can't both hand it out. Returns null when that
+  // guard loses. Admin assignment (the route) never sets it.
+  static async assignProvider({
+    complaintId, providerId, actorId, actorRole, force = false, onlyIfUnassigned = false, ranking,
+  }: AssignProviderInput): Promise<ComplaintWithRelations | null> {
     const complaint = await prisma.complaint.findFirst({
       where: { id: complaintId, isDeleted: false },
     });
@@ -653,30 +915,35 @@ export class ComplaintService {
     if (!provider) throw new ApiError(404, 'Provider not found');
 
     const now = new Date();
-    const withinHours = isWithinBusinessHours(now);
+    const data: Prisma.ComplaintUncheckedUpdateManyInput = force
+      ? {
+          // Force assignment (§5.2): accepted on the provider's behalf —
+          // no popup, no offer deadline for the sweep to act on.
+          providerId,
+          providerAccepted:   true,
+          providerAcceptedAt: now,
+          assignmentPending:  false,
+          assignmentDeadline: null,
+          waitingSince:       null,
+        }
+      : {
+          // An offer: the provider has until the deadline to accept or
+          // reject, after which the sweep moves it to the next provider.
+          providerId,
+          providerAccepted:   false,
+          providerAcceptedAt: null,
+          assignmentPending:  false,
+          assignmentDeadline: offerDeadline(now),
+          waitingSince:       null,
+        };
 
-    const updated = await prisma.complaint.update({
-      where: { id: complaintId },
-      data: force
-        ? {
-            // Force assignment (§5.2): accepted on the provider's behalf —
-            // no popup to defer, no deadline for the sweep to act on.
-            providerId,
-            providerAccepted:   true,
-            providerAcceptedAt: now,
-            assignmentPending:  false,
-            assignmentDeadline: null,
-          }
-        : {
-            providerId,
-            providerAccepted:   false,
-            providerAcceptedAt: null,
-            // Outside 9am-6pm IST, hold the job-assignment popup until the
-            // provider next opens the app (claimPendingAssignment) instead of
-            // alerting them immediately.
-            assignmentPending:  !withinHours,
-            assignmentDeadline: withinHours ? null : nextAssignmentDeadline(now),
-          },
+    const { count } = await prisma.complaint.updateMany({
+      where: { id: complaintId, ...(onlyIfUnassigned && { providerId: null }) },
+      data,
+    });
+    if (count === 0) return null;
+    const updated = await prisma.complaint.findUniqueOrThrow({
+      where:   { id: complaintId },
       include: COMPLAINT_INCLUDE,
     });
 
@@ -685,7 +952,12 @@ export class ComplaintService {
       event: 'PROVIDER_ASSIGNED',
       actorId: actorId ?? null,
       actorRole: actorRole ?? null,
-      metadata: { providerId, withinBusinessHours: withinHours, forced: force },
+      metadata: {
+        providerId,
+        forced: force,
+        ...(!force && { offerExpiresAt: data.assignmentDeadline }),
+        ...(ranking && { ranking }),
+      },
     });
 
     // Reassigned away from someone else (admin reassign from watchtower) —
@@ -708,20 +980,16 @@ export class ComplaintService {
       emit(() => RealtimeService.emitComplaintUpdated(updated as unknown as Record<string, unknown>));
       // Plain tray notification — deliberately not dataOnly and without
       // `event: 'complaint_assigned'`, which is what radix's full-screen
-      // popup/ringer keys on (JobAssignmentPushReceiver). Skipped outside
-      // business hours rather than buzzing a phone overnight; the job is in
-      // their list either way.
-      if (withinHours) {
-        emit(() =>
-          NotificationService.sendToUser({
-            userId:      providerId,
-            title:       'Job Assigned to You',
-            body:        `You have been assigned: "${complaint.title}". Open the app for details.`,
-            type:        NotificationType.COMPLAINT,
-            complaintId,
-          }),
-        );
-      }
+      // popup/ringer keys on (JobAssignmentPushReceiver).
+      emit(() =>
+        NotificationService.sendToUser({
+          userId:      providerId,
+          title:       'Job Assigned to You',
+          body:        `You have been assigned: "${complaint.title}". Open the app for details.`,
+          type:        NotificationType.COMPLAINT,
+          complaintId,
+        }),
+      );
       emit(() =>
         NotificationService.sendToUser({
           userId:      complaint.userId,
@@ -734,45 +1002,35 @@ export class ComplaintService {
       return updated;
     }
 
+    emit(() => RealtimeService.emitProviderAssigned(updated as unknown as Record<string, unknown>));
+    // Always pushed, alongside the realtime broadcast above. This used to be
+    // skipped whenever RealtimeService.isProviderOnline() saw the provider's
+    // presence on the channel — but presence outlives a dead socket (the
+    // server only notices on heartbeat timeout, and radix's Android
+    // keep-alive service can hold a stale channel), so providers whose
+    // socket had silently dropped got neither the socket event nor a push.
+    // Radix de-duplicates when both arrive: its native push receiver skips
+    // while the app is on screen (JS shows the in-app popup), and the
+    // ringer ignores a second start for a job it's already ringing for.
     emit(() =>
-      RealtimeService.emitProviderAssigned(updated as unknown as Record<string, unknown>, withinHours),
+      NotificationService.sendToUser({
+        userId:      providerId,
+        title:       'New Job Assigned',
+        body:        `You have been assigned a new service complaint: "${complaint.title}"`,
+        type:        NotificationType.COMPLAINT,
+        complaintId,
+        // Data-only — lets the provider app show a full-screen incoming-job
+        // popup even when backgrounded/locked, instead of a plain tray notification.
+        dataOnly:    true,
+        // actionToken lets radix's native floating popup accept/reject
+        // without opening the app — see respondToAssignmentWithToken.
+        metadata:    {
+          event:       'complaint_assigned',
+          actionToken: ComplaintService.issueAssignmentActionToken(complaintId, providerId),
+          ...assignmentPushDetails(updated),
+        },
+      }),
     );
-    // Outside business hours the 'complaint:assigned' popup is held back
-    // (see emitProviderAssigned), but the new provider's list/task count
-    // should still refresh silently if the app happens to be open.
-    if (!withinHours) {
-      emit(() => RealtimeService.emitComplaintUpdated(updated as unknown as Record<string, unknown>));
-    }
-    if (withinHours) {
-      // Always pushed, alongside the realtime broadcast above. This used to be
-      // skipped whenever RealtimeService.isProviderOnline() saw the provider's
-      // presence on the channel — but presence outlives a dead socket (the
-      // server only notices on heartbeat timeout, and radix's Android
-      // keep-alive service can hold a stale channel), so providers whose
-      // socket had silently dropped got neither the socket event nor a push.
-      // Radix de-duplicates when both arrive: its native push receiver skips
-      // while the app is on screen (JS shows the in-app popup), and the
-      // ringer ignores a second start for a job it's already ringing for.
-      emit(() =>
-        NotificationService.sendToUser({
-          userId:      providerId,
-          title:       'New Job Assigned',
-          body:        `You have been assigned a new service complaint: "${complaint.title}"`,
-          type:        NotificationType.COMPLAINT,
-          complaintId,
-          // Data-only — lets the provider app show a full-screen incoming-job
-          // popup even when backgrounded/locked, instead of a plain tray notification.
-          dataOnly:    true,
-          // actionToken lets radix's native floating popup accept/reject
-          // without opening the app — see respondToAssignmentWithToken.
-          metadata:    {
-            event:       'complaint_assigned',
-            actionToken: ComplaintService.issueAssignmentActionToken(complaintId, providerId),
-            ...assignmentPushDetails(updated),
-          },
-        }),
-      );
-    }
     emit(() =>
       NotificationService.sendToUser({
         userId:      complaint.userId,
@@ -786,14 +1044,12 @@ export class ComplaintService {
     return updated;
   }
 
-  // Called when a provider's app opens (splash / cold start / resume) —
-  // delivers every job-assignment popup that was deferred because it landed
-  // outside business hours (there can be more than one), and clears each
-  // deferral so the deadline sweep (see reassignExpiredPendingAssignments)
-  // leaves them alone. Returns the complaints directly so the caller can
-  // show all of them (queued one after another) immediately, rather than
-  // waiting on a push/realtime round trip — no realtime/push emit here,
-  // since this REST response is itself the delivery.
+  // LEGACY — called when a provider's app opens (splash / cold start /
+  // resume). Delivered job popups that the removed 9am-6pm rule had deferred.
+  // Nothing sets assignmentPending any more, so this only drains rows deferred
+  // before that change; each claimed one gets a normal offer deadline so it
+  // still expires if ignored. Kept because installed radix builds call it.
+  // No realtime/push emit here — the REST response is the delivery.
   static async claimPendingAssignments(providerId: string): Promise<ComplaintWithRelations[]> {
     const complaints = await prisma.complaint.findMany({
       where: {
@@ -809,7 +1065,7 @@ export class ComplaintService {
 
     await prisma.complaint.updateMany({
       where: { id: { in: complaints.map((c) => c.id) } },
-      data: { assignmentPending: false, assignmentDeadline: null },
+      data: { assignmentPending: false, assignmentDeadline: offerDeadline() },
     });
 
     for (const complaint of complaints) {
@@ -823,61 +1079,87 @@ export class ComplaintService {
     return complaints;
   }
 
-  // Background sweep (see jobs/assignmentDeadlineSweep.ts) — reassigns any
-  // complaint whose provider never opened the app to see their deferred,
-  // outside-business-hours assignment before the deadline. Mirrors
-  // rejectAssignment's reassignment path, just triggered by a timeout
-  // instead of an explicit reject.
-  static async reassignExpiredPendingAssignments(): Promise<void> {
+  // Takes an unanswered offer back from its provider: clears the assignment,
+  // records them on ComplaintRejection (never offered this complaint again)
+  // and closes their popup. The write is guarded on the provider still
+  // holding an un-accepted offer, so an accept landing in between wins and
+  // this becomes a no-op (returns false). Does NOT re-offer — callers do.
+  private static async takeBackOffer(
+    complaintId: string,
+    providerId: string,
+    event: 'ASSIGNMENT_OFFER_EXPIRED' | 'ASSIGNMENT_OFFER_WITHDRAWN',
+    reason: string,
+  ): Promise<boolean> {
+    const count = await prisma.$transaction(async (tx) => {
+      const res = await tx.complaint.updateMany({
+        where: { id: complaintId, providerId, providerAccepted: false, stage: ComplaintStage.ENTRANCE, isDeleted: false },
+        data: {
+          providerId:         null,
+          providerAccepted:   false,
+          providerAcceptedAt: null,
+          assignmentPending:  false,
+          assignmentDeadline: null,
+        },
+      });
+      if (res.count > 0) await recordRejection(tx, complaintId, providerId);
+      return res.count;
+    });
+    if (count === 0) return false;
+
+    await logComplaintEvent({ complaintId, event, metadata: { providerId, reason } });
+    const updated = await prisma.complaint.findUnique({ where: { id: complaintId }, include: COMPLAINT_INCLUDE });
+    if (updated) {
+      // Drops the job from their list and closes an open popup/ringer.
+      emit(() => RealtimeService.emitProviderUnassigned(providerId, updated as unknown as Record<string, unknown>));
+      emit(() => RealtimeService.emitComplaintUpdated(updated as unknown as Record<string, unknown>));
+    }
+    return true;
+  }
+
+  // Sweep step: offers past their deadline with no answer. Each is taken back
+  // from its provider; returns one providerId per expired offer so the caller
+  // can count the miss (ProviderDutyService.recordMissedOffer). The complaint
+  // is left unassigned — dispatchUnassignedComplaints offers it to the next
+  // provider. Covers legacy deferred rows too (same columns).
+  static async expireUnansweredOffers(now: Date = new Date()): Promise<string[]> {
     const expired = await prisma.complaint.findMany({
       where: {
-        assignmentPending: true,
-        assignmentDeadline: { lt: new Date() },
-        isDeleted: false,
-        stage: { notIn: [ComplaintStage.COMPLETED, ComplaintStage.REJECTED] },
+        providerId:         { not: null },
+        providerAccepted:   false,
+        assignmentDeadline: { lt: now },
+        stage:              ComplaintStage.ENTRANCE,
+        isDeleted:          false,
       },
+      select: { id: true, providerId: true },
+      take:   100,
     });
 
+    const missedBy: string[] = [];
     for (const complaint of expired) {
-      if (!complaint.providerId) continue;
+      const providerId = complaint.providerId!;
+      const taken = await ComplaintService.takeBackOffer(
+        complaint.id, providerId, 'ASSIGNMENT_OFFER_EXPIRED', 'no response before the offer deadline',
+      );
+      if (!taken) continue;
+      logger.info('[Complaint] Offer expired without an answer', { complaintId: complaint.id, providerId });
+      missedBy.push(providerId);
+    }
+    return missedBy;
+  }
 
-      const expiredProviderId = complaint.providerId;
-
-      // Guarded by `assignmentPending: true` in the WHERE clause, not just the
-      // initial findMany above — closes the race where the provider opens the
-      // app and claimPendingAssignment() clears the flag in between this
-      // sweep's read and write. Without this check, a provider who claimed
-      // their popup an instant before the sweep runs could still get yanked
-      // off the job it just showed them. The rejection row is written in the
-      // same transaction, only when the guarded update actually happened.
-      const count = await prisma.$transaction(async (tx) => {
-        const res = await tx.complaint.updateMany({
-          where: { id: complaint.id, assignmentPending: true },
-          data: {
-            providerId:         null,
-            providerAccepted:   false,
-            providerAcceptedAt: null,
-            assignmentPending:  false,
-            assignmentDeadline: null,
-          },
-        });
-        if (res.count > 0) await recordRejection(tx, complaint.id, expiredProviderId);
-        return res.count;
-      });
-      if (count === 0) continue;
-      const rejectedProviderIds = await rejectedProviderIdsFor(complaint.id);
-
-      logger.info('[Complaint] Provider never opened app before assignment deadline — reassigning', {
-        complaintId: complaint.id, providerId: complaint.providerId,
-      });
-
-      await logComplaintEvent({
-        complaintId: complaint.id,
-        event: 'ASSIGNMENT_EXPIRED_REASSIGNING',
-        metadata: { providerId: complaint.providerId },
-      });
-
-      await ComplaintService.autoAssignProvider(complaint.id, rejectedProviderIds);
+  // A provider went off duty: every offer they haven't answered is withdrawn
+  // (no penalty) and re-offered to someone else. Jobs they already accepted
+  // stay theirs.
+  static async withdrawPendingOffers(providerId: string): Promise<void> {
+    const pending = await prisma.complaint.findMany({
+      where:  { providerId, providerAccepted: false, stage: ComplaintStage.ENTRANCE, isDeleted: false },
+      select: { id: true },
+    });
+    for (const { id } of pending) {
+      const taken = await ComplaintService.takeBackOffer(
+        id, providerId, 'ASSIGNMENT_OFFER_WITHDRAWN', 'provider went off duty',
+      );
+      if (taken) emit(() => ComplaintService.autoAssignProvider(id));
     }
   }
 
@@ -891,14 +1173,24 @@ export class ComplaintService {
 
     if (complaint.providerAccepted) throw new ApiError(400, 'Assignment already accepted');
 
-    const updated = await prisma.complaint.update({
-      where: { id: complaintId },
+    // Guarded on the offer still being theirs and un-accepted: if the sweep
+    // expired it (or it was withdrawn) between the read above and this write,
+    // the accept must not land on a complaint that's no longer theirs.
+    const { count } = await prisma.complaint.updateMany({
+      where: { id: complaintId, providerId, providerAccepted: false, isDeleted: false },
       data: {
         providerAccepted:   true,
         providerAcceptedAt: new Date(),
+        assignmentPending:  false,
+        assignmentDeadline: null,
       },
+    });
+    if (count === 0) throw new ApiError(409, 'This job is no longer assigned to you');
+    const updated = await prisma.complaint.findUniqueOrThrow({
+      where:   { id: complaintId },
       include: COMPLAINT_INCLUDE,
     });
+    await resetMissedOffers(providerId);
 
     await logComplaintEvent({
       complaintId,
@@ -939,22 +1231,29 @@ export class ComplaintService {
     // (respondToAssignmentWithToken) already makes.
     if (complaint.providerAccepted) throw new ApiError(409, 'You have already accepted this job');
 
-    const updated = await prisma.complaint.update({
-      where: { id: complaintId },
-      data: {
-        providerId:         null,
-        providerAccepted:   false,
-        providerAcceptedAt: null,
-        rejections: {
-          upsert: {
-            where:  { complaintId_providerId: { complaintId, providerId } },
-            create: { providerId },
-            update: { isDeleted: false },
-          },
+    // Same guard as acceptAssignment — a reject racing the sweep must not
+    // clear a complaint that has already moved on to someone else.
+    const rejected = await prisma.$transaction(async (tx) => {
+      const res = await tx.complaint.updateMany({
+        where: { id: complaintId, providerId, providerAccepted: false, isDeleted: false },
+        data: {
+          providerId:         null,
+          providerAccepted:   false,
+          providerAcceptedAt: null,
+          assignmentPending:  false,
+          assignmentDeadline: null,
         },
-      },
+      });
+      if (res.count > 0) await recordRejection(tx, complaintId, providerId);
+      return res.count;
+    });
+    if (rejected === 0) throw new ApiError(409, 'This job is no longer assigned to you');
+    const updated = await prisma.complaint.findUniqueOrThrow({
+      where:   { id: complaintId },
       include: COMPLAINT_INCLUDE,
     });
+    // Answering (even "no") is not a missed offer.
+    await resetMissedOffers(providerId);
 
     await logComplaintEvent({
       complaintId,
@@ -985,9 +1284,9 @@ export class ComplaintService {
     // Previously a rejection just cleared providerId and stopped there — the
     // complaint silently stalled unassigned until an admin manually
     // reassigned it, despite the notification above promising "we are
-    // finding another." Re-run auto-assign excluding everyone who's already
-    // rejected this complaint.
-    emit(() => ComplaintService.autoAssignProvider(complaintId, updated.rejections.map((r) => r.providerId)));
+    // finding another." Re-run auto-assign; it skips everyone with a
+    // ComplaintRejection row for this complaint.
+    emit(() => ComplaintService.autoAssignProvider(complaintId));
 
     return updated;
   }
@@ -1179,7 +1478,17 @@ export class ComplaintService {
           part.provider_cut ?? 0,
         );
 
-        if (item.priceOverridden) return { ...item, labour };
+        if (item.priceOverridden) {
+          // A lowered price below the provider's labour would make a CASH job
+          // net-positive for the provider (credited labour > debited total).
+          if (labour > item.unitPrice) {
+            throw new ApiError(
+              400,
+              `"${item.name}": price ₹${item.unitPrice} is below the provider's labour of ₹${labour} — use a custom item to set both`,
+            );
+          }
+          return { ...item, labour };
+        }
         return { ...item, name: part.name, unitPrice: part.face_value, labour };
       }),
     );
@@ -1205,21 +1514,30 @@ export class ComplaintService {
       }
       quote = await prisma.quote.findUniqueOrThrow({ where: { complaintId } });
     } else {
-      quote = await prisma.quote.upsert({
-        where:  { complaintId },
-        update: { items: snapshotItems, totalAmount, notes: notes ?? null, status: QuoteStatus.PENDING },
-        create: { complaintId, items: snapshotItems, totalAmount, notes: notes ?? null },
+      // Stage move + quote write together, and only from the stage we read —
+      // an unguarded update here turned a complaint cancelled in the meantime
+      // (→ REJECTED) back into APPROVAL with a fresh PENDING quote.
+      quote = await prisma.$transaction(async (tx) => {
+        const { count } = await tx.complaint.updateMany({
+          where: { id: complaintId, stage: complaint.stage, isDeleted: false },
+          data:  { stage: ComplaintStage.APPROVAL },
+        });
+        if (count === 0) {
+          throw new ApiError(409, 'This complaint changed in the meantime. Refresh and try again.');
+        }
+        return tx.quote.upsert({
+          where:  { complaintId },
+          update: { items: snapshotItems, totalAmount, notes: notes ?? null, status: QuoteStatus.PENDING },
+          create: { complaintId, items: snapshotItems, totalAmount, notes: notes ?? null },
+        });
       });
     }
 
-    // Move stage to APPROVAL so customer can review (a revision is already there)
-    const updatedComplaint = isRevision
-      ? await prisma.complaint.findUniqueOrThrow({ where: { id: complaintId }, include: COMPLAINT_INCLUDE })
-      : await prisma.complaint.update({
-          where: { id: complaintId },
-          data:  { stage: ComplaintStage.APPROVAL },
-          include: COMPLAINT_INCLUDE,
-        });
+    // Stage is APPROVAL now (moved above; a revision was already there).
+    const updatedComplaint = await prisma.complaint.findUniqueOrThrow({
+      where: { id: complaintId },
+      include: COMPLAINT_INCLUDE,
+    });
 
     await logComplaintEvent({
       complaintId,
@@ -1250,6 +1568,33 @@ export class ComplaintService {
     return { complaint: updatedComplaint, quote };
   }
 
+  // Applies a customer's approve/reject only if the complaint is still in
+  // APPROVAL with a PENDING quote. The old plain update() let a response that
+  // raced a cancellation (→ REJECTED) resurrect the job, and a double approve
+  // on a zero quote record the work history twice.
+  private static async claimQuoteResponse(
+    complaintId: string,
+    complaintData: Prisma.ComplaintUpdateManyMutationInput,
+    quoteStatus: QuoteStatus,
+  ) {
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.complaint.updateMany({
+        where: {
+          id:        complaintId,
+          stage:     ComplaintStage.APPROVAL,
+          isDeleted: false,
+          quote:     { status: QuoteStatus.PENDING },
+        },
+        data: complaintData,
+      });
+      if (count === 0) {
+        throw new ApiError(409, 'This quote is no longer pending approval. Refresh and try again.');
+      }
+      await tx.quote.update({ where: { complaintId }, data: { status: quoteStatus } });
+      return tx.complaint.findUniqueOrThrow({ where: { id: complaintId }, include: COMPLAINT_INCLUDE });
+    });
+  }
+
   static async respondToQuote({ complaintId, userId, approved, rejectionReason, asAdmin }: RespondToQuoteInput) {
     const complaint = await prisma.complaint.findFirst({
       where:   { id: complaintId, ...(asAdmin ? {} : { userId }), isDeleted: false },
@@ -1270,17 +1615,11 @@ export class ComplaintService {
           ? ComplaintStage.COMPLETED
           : ComplaintStage.IN_PROGRESS;
 
-      const [updatedComplaint] = await prisma.$transaction([
-        prisma.complaint.update({
-          where: { id: complaintId },
-          data:  { stage: nextStage },
-          include: COMPLAINT_INCLUDE,
-        }),
-        prisma.quote.update({
-          where: { complaintId },
-          data:  { status: QuoteStatus.APPROVED },
-        }),
-      ]);
+      const updatedComplaint = await ComplaintService.claimQuoteResponse(
+        complaintId,
+        { stage: nextStage },
+        QuoteStatus.APPROVED,
+      );
 
       await logComplaintEvent({
         complaintId,
@@ -1315,22 +1654,16 @@ export class ComplaintService {
       return updatedComplaint;
     } else {
       // Rejected — customer declined the quote, close the complaint
-      const [updatedComplaint] = await prisma.$transaction([
-        prisma.complaint.update({
-          where: { id: complaintId },
-          data:  {
-            stage:           ComplaintStage.REJECTED,
-            rejectionReason: rejectionReason ?? null,
-            rejectedAt:      new Date(),
-            rejectedBy:      userId,
-          },
-          include: COMPLAINT_INCLUDE,
-        }),
-        prisma.quote.update({
-          where: { complaintId },
-          data:  { status: QuoteStatus.REJECTED },
-        }),
-      ]);
+      const updatedComplaint = await ComplaintService.claimQuoteResponse(
+        complaintId,
+        {
+          stage:           ComplaintStage.REJECTED,
+          rejectionReason: rejectionReason ?? null,
+          rejectedAt:      new Date(),
+          rejectedBy:      userId,
+        },
+        QuoteStatus.REJECTED,
+      );
 
       await logComplaintEvent({
         complaintId,
@@ -1389,6 +1722,10 @@ export class ComplaintService {
       }
     }
 
+    if (complaint.stage === ComplaintStage.COMPLETED || complaint.stage === ComplaintStage.REJECTED) {
+      throw new ApiError(400, 'This complaint is already closed');
+    }
+
     const linkedDeviceIds: string[] = [];
     for (const item of devices) {
       if (item.deviceId) {
@@ -1427,12 +1764,31 @@ export class ComplaintService {
       skipDuplicates: true,
     });
 
-    const wasQrValidated = complaint.stage === ComplaintStage.QR_VALIDATED;
-    const updated = await prisma.complaint.update({
+    // Only QR_VALIDATED → ESTIMATION is a stage change here, and it's a guarded
+    // write. This used to write back the stage read at the top unconditionally,
+    // so a settlement (PAYMENT → COMPLETED) or a quote (→ APPROVAL) landing in
+    // between got reverted — a COMPLETED job could go back to PAYMENT and be
+    // settled (and the provider credited) a second time.
+    let wasQrValidated = false;
+    if (complaint.stage === ComplaintStage.QR_VALIDATED) {
+      const { count } = await prisma.complaint.updateMany({
+        where: { id: complaintId, stage: ComplaintStage.QR_VALIDATED },
+        data:  { stage: ComplaintStage.ESTIMATION },
+      });
+      wasQrValidated = count > 0;
+      if (wasQrValidated) {
+        await logComplaintEvent({
+          complaintId,
+          event:     'STAGE_CHANGED',
+          fromStage: ComplaintStage.QR_VALIDATED,
+          toStage:   ComplaintStage.ESTIMATION,
+          actorId:   requesterId,
+          actorRole: requesterRole,
+        });
+      }
+    }
+    const updated = await prisma.complaint.findUniqueOrThrow({
       where: { id: complaintId },
-      data: {
-        stage: wasQrValidated ? ComplaintStage.ESTIMATION : complaint.stage,
-      },
       include: COMPLAINT_INCLUDE,
     });
 
@@ -1497,6 +1853,12 @@ export class ComplaintService {
 
     if (complaint.stage !== ComplaintStage.ENTRANCE) {
       throw new ApiError(400, 'QR already validated');
+    }
+    // An un-accepted offer can still be taken back (expiry sweep, going off
+    // duty) — but only while in ENTRANCE. Scanning in before accepting moved
+    // the job out of reach of both, leaving it "not accepted" forever.
+    if (!complaint.providerAccepted) {
+      throw new ApiError(400, 'Accept this job before scanning the entry QR');
     }
     if (complaint.entryQrToken !== token) {
       throw new ApiError(400, 'Invalid QR token');
@@ -1648,19 +2010,39 @@ export class ComplaintService {
     }
 
     const ownerId = asAdmin ? original.userId : userId;
+    const targetAddressId = addressId ?? original.addressId;
 
-    let newComplaint = await prisma.complaint.create({
-      data: {
-        userId:    ownerId,
-        title:     title ?? original.title,
-        notes:     notes ?? null,
-        addressId: addressId ?? original.addressId,
-        groupId:   original.groupId,
-        requestedDevices: original.requestedDevices ?? Prisma.JsonNull,
-        stage:     ComplaintStage.ENTRANCE,
-        parentId:  complaintId,
-      },
-      include: COMPLAINT_INCLUDE,
+    // The address must be one of the customer's active addresses (same rule
+    // and lock as createComplaint) — otherwise a job could be dispatched to
+    // someone else's address, or to a home the customer has moved out of.
+    let newComplaint = await prisma.$transaction(async (tx) => {
+      await AddressService.lockAddress(tx, targetAddressId);
+      const address = await tx.address.findFirst({ where: { id: targetAddressId, userId: ownerId } });
+      if (!address) throw new ApiError(404, 'Address not found');
+      if (address.isDeleted) {
+        // Distinct code so clients can ask for the new address and retry.
+        throw new ApiError(
+          409,
+          addressId
+            ? 'This address is no longer active. Choose another address.'
+            : 'The original address is no longer active. Choose the address for this visit.',
+          { code: 'ADDRESS_ARCHIVED' },
+        );
+      }
+
+      return tx.complaint.create({
+        data: {
+          userId:    ownerId,
+          title:     title ?? original.title,
+          notes:     notes ?? null,
+          addressId: targetAddressId,
+          groupId:   original.groupId,
+          requestedDevices: original.requestedDevices ?? Prisma.JsonNull,
+          stage:     ComplaintStage.ENTRANCE,
+          parentId:  complaintId,
+        },
+        include: COMPLAINT_INCLUDE,
+      });
     });
 
     // Carry over whichever physical devices were already identified on the

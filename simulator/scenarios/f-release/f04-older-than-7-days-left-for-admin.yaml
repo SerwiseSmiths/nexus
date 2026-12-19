@@ -1,0 +1,25 @@
+id: F-04
+name: A complaint older than 7 days is left for an admin
+description: |
+  The pool only covers the last 7 days. A complaint raised 8 days ago is not
+  auto-offered any more, even with a free provider next door — an admin has to
+  handle it (force-assign or close).
+tags: [pool, release]
+start: 2026-12-16 11:00
+
+providers:
+  - name: ravi
+    location: { north: 1 }
+
+complaints:
+  - name: old
+    raisedAt: "-8d"
+
+steps:
+  - advanceTo: "2026-12-17 10:00"
+  - expect:
+      - complaint: old
+        unassigned: true
+        offerOrder: []
+      - provider: ravi
+        offers: 0

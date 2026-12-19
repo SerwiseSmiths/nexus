@@ -697,13 +697,15 @@ export class PaymentService {
     // Requested devices spanning multiple device-type groups become multiple
     // complaints — one Razorpay payment still only produces one audit ledger
     // entry, tied to the first complaint created.
+    // The address was checked when the order was created; if the customer has
+    // archived it since, the paid booking is still created (and flagged).
     const complaints = await ComplaintService.createComplaint({
       userId:    paymentOrder.userId,
       title,
       notes:     notesParts.join('\n'),
       addressId: meta.addressId ?? '',
       requestedDevices,
-    });
+    }, { allowArchivedAddress: true });
     const [complaint] = complaints;
 
     // The booking now exists, so the payment IS applied — from here nothing may

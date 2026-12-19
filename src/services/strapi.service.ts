@@ -126,8 +126,12 @@ export class StrapiService {
     );
 
     if (!deviceType) return parts;
+    // Case-insensitive: callers send either the deviceKey (`air_conditioner`)
+    // or the DeviceType enum (`AIR_CONDITIONER`) — an exact match silently
+    // returned only untagged parts for one of the two.
+    const wanted = deviceType.toLowerCase();
     return parts.filter(
-      (p) => !p.device_types?.length || p.device_types.some((dt) => dt.key === deviceType),
+      (p) => !p.device_types?.length || p.device_types.some((dt) => dt.key?.toLowerCase() === wanted),
     );
   }
 

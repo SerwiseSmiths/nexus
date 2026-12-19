@@ -1,5 +1,6 @@
 import { DeviceType, Prisma } from '@prisma/client';
 import prisma from '@/services/prisma.service';
+import { flushBackgroundTasks } from '@/utils/background';
 
 // Money columns come back as Prisma.Decimal; this lets a ledger row be
 // compared with toMatchObject({ amount: 300 }).
@@ -34,6 +35,9 @@ export async function seedDeviceTypeGroups() {
 // is re-seeded after every reset so every test starts with the standard
 // one-group-per-type set.
 export async function resetAllTestTables() {
+  // Background auto-assign from the previous test can still be writing rows
+  // (audit log, offers); let it finish so the deletes below don't race it.
+  await flushBackgroundTasks();
   // NotificationEvent references Notification, Complaint and User — clear it
   // (and Notification, which references Complaint + User) first.
   await prisma.notificationEvent.deleteMany({});
@@ -50,12 +54,14 @@ export async function resetAllTestTables() {
   await prisma.refreshToken.deleteMany({});
   await prisma.deviceToken.deleteMany({});
   await prisma.wallet.deleteMany({});
+  await prisma.providerDutySession.deleteMany({});
   await prisma.providerProfile.deleteMany({});
   await prisma.complaint.deleteMany({});
   await prisma.subscriptionService.deleteMany({});
   await prisma.subscription.deleteMany({});
   await prisma.device.deleteMany({});
   await prisma.deviceTypeGroup.deleteMany({});
+  await prisma.addressTransfer.deleteMany({});
   await prisma.address.deleteMany({});
   await prisma.otp.deleteMany({});
   await prisma.providerSignupRequest.deleteMany({});

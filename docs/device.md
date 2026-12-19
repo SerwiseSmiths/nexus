@@ -165,4 +165,22 @@ src/tests/{dbHelpers,authHelpers,apiClient}.ts — shared test infra (extended f
 
 ## 9. Change Log
 
+- **2026-12-19** — Address module gaps closed (migration `20261219150000_address_gaps`):
+  - **Paid bookings:** archive/delete/move return 409 while a `complaint_payment` order for the address was started in the last 30 minutes and isn't settled. A booking paid later than that still gets its ticket on the archived address (`createComplaint(…, { allowArchivedAddress: true })`, used only by `PaymentService.fulfillComplaintPayment`), with a ⚠ line at the top of the ticket notes (also in the Telegram alert).
+  - **Booking vs archive race:** `createComplaint`, `reopenComplaint`, archive, move and `DeviceService.setAddress` all take `AddressService.lockAddress` (`SELECT … FOR UPDATE` on the address row) before checking it.
+  - **Reopen:** refused with 409 and `data.code = "ADDRESS_ARCHIVED"` when the address is archived; clients ask for the new address and retry with `addressId`.
+  - **Device address:** `PATCH /device/:id` accepts `addressId`; admin `PATCH /device/customer/:userId/:deviceId/address`. 409 while a job is open on the device. Move house also accepts devices that have no address.
+  - **History:** new `WorkHistoryEvent.RELOCATED`, written per device by move house and by `setAddress` ("Moved from A to B" / "Placed at B").
+  - **Saved address everywhere:** the Prisma query extension now applies the frozen address to complaints nested in any model's result, not just top-level complaint queries.
+  - **Old archived addresses** (no reason) labelled by the migration: ARCHIVED if they ever had a complaint, else DELETED; `archivedAt` = their last update.
+  - Tests in `src/tests/user/address-gaps.test.ts`.
+
+- **2026-12-19** — Address archive + move house (same customer only), `AddressService` in `address.service.ts`:
+  - Customer: `GET /me/addresses/previous` (archived as `MOVED`/`ARCHIVED`), `GET /me/addresses/transfers`, `PATCH /me/addresses/:id/archive`, `PATCH /me/addresses/:id/restore` (previous addresses only, not `DELETED`), `POST /me/addresses/:id/move`. Admin: `POST /user/customers/:id/addresses/:addressId/move`, `GET /user/customers/:id/address-transfers`; admin restore works for any reason.
+  - Move: body `{ toAddressId, deviceIds?, archiveOld = true, note? }`. Moves the given devices (default: every active device at the old address) and archives the old address as `MOVED`, writing one append-only `AddressTransfer` row, all in one serializable transaction. Devices left at an already-archived address can still be moved out. Complaints are never moved.
+  - 409 when a job is open at the address being archived/deleted/moved out of, or on a selected device; 400 for a provider's profile address. **This also applies to the existing `DELETE /me/addresses/:id` and admin archive**, which used to succeed.
+  - Tests in `src/tests/user/address-move.test.ts`.
+
+- **2026-12-19** — `addDevice` and `addDeviceForCustomer` now check that `addressId` is one of the device owner's own active addresses (404 `Address not found` otherwise). Before, any id was stored as-is, including another customer's or an archived address. Tests in `device-address.test.ts`.
+
 - **2026-09-07** — Initial hardening pass: fixed the provider-customer authorization gap (`assertProviderCanAccessCustomer`, §3), fixed `purchaseDate` silently accepting unparseable dates (§4), curated validation error messages away from raw Zod issue arrays (§4), added the missing `GET /device-types` test coverage, extended shared test infra to support multi-module test runs, wrote this doc.

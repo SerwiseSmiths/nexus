@@ -1,0 +1,27 @@
+id: D-04
+name: Admin switches a provider off duty from watchtower
+description: |
+  Ravi called in sick; an admin flips his switch off in watchtower while he
+  has a popup open. Same effect as Ravi doing it himself: the offer moves to
+  Amit with no penalty.
+tags: [duty, admin]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+  - name: amit
+    location: { north: 9 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - adminDutyOff: ravi
+  - expect:
+      - complaint: c1
+        offeredTo: amit
+      - provider: ravi
+        onDuty: false
+        missedOffers: 0

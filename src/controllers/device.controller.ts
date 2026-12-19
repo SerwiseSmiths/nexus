@@ -8,6 +8,7 @@ import type {
   AddWorkHistoryBody,
   AddDeviceForCustomerBody,
   DeviceKey,
+  SetDeviceAddressBody,
 } from '@/types/device.types';
 
 export class DeviceController {
@@ -52,14 +53,31 @@ export class DeviceController {
 
   static async updateDevice(req: AuthRequest, res: Response, next: NextFunction) {
     try {
-      const { imageUrl, metadata } = req.body as UpdateDeviceBody;
+      const { imageUrl, metadata, addressId } = req.body as UpdateDeviceBody;
+      if (addressId !== undefined && (typeof addressId !== 'string' || !addressId)) {
+        return ApiResponse.error(res, 400, 'addressId must be an address id');
+      }
       const device = await DeviceService.updateDevice({
         deviceId: req.params.id as string,
         userId:   req.user!.id,
         imageUrl,
         metadata,
+        addressId,
       });
       return ApiResponse.success(res, 200, 'Device updated successfully', { device });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** ADMIN: place a customer's device at another of their addresses. */
+  static async setAddressForCustomer(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const { addressId } = req.body as SetDeviceAddressBody;
+      if (typeof addressId !== 'string' || !addressId) return ApiResponse.error(res, 400, 'addressId is required');
+
+      const device = await DeviceService.setAddress(req.params.deviceId as string, req.params.userId as string, addressId);
+      return ApiResponse.success(res, 200, 'Device address updated successfully', { device });
     } catch (error) {
       next(error);
     }

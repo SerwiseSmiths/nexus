@@ -4,6 +4,7 @@ import { AddressController } from '@/controllers/address.controller';
 import { SubscriptionController } from '@/controllers/subscription.controller';
 import { WalletController } from '@/controllers/wallet.controller';
 import { HomeController } from '@/controllers/home.controller';
+import { ProviderDutyController } from '@/controllers/provider-duty.controller';
 import { auth } from '@/middlewares/auth.middleware';
 import { authorize } from '@/middlewares/authorize.middleware';
 import { Role } from '@prisma/client';
@@ -119,6 +120,84 @@ router.patch('/profile', auth, UserController.updateProfile);
  */
 router.patch('/skills', auth, authorize([Role.PROVIDER]), UserController.updateSkills);
 
+// ─── Duty switch (provider) ──────────────────────────────────────────────────
+
+/**
+ * @swagger
+ * /me/duty:
+ *   get:
+ *     summary: Get own duty status (provider)
+ *     description: >
+ *       Only on-duty providers are offered complaints. Inside the push hours
+ *       (default 9:00-17:00 IST) that is enough; outside them the provider must
+ *       also have the app open (see POST /me/heartbeat).
+ *       onDutySince is the start of the current on-duty stretch (null when off).
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Duty status fetched
+ *   patch:
+ *     summary: Switch own duty on or off (provider)
+ *     description: >
+ *       On: starts receiving job offers, and is offered any waiting complaint nearby.
+ *       Off: no new offers; unanswered offers are withdrawn with no penalty and go to
+ *       someone else; accepted jobs stay assigned. Idempotent.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [isOnDuty]
+ *             properties:
+ *               isOnDuty:
+ *                 type: boolean
+ *     responses:
+ *       200:
+ *         description: Duty status updated
+ *       400:
+ *         description: Validation error, or the provider account is inactive
+ */
+router.get('/duty', auth, authorize([Role.PROVIDER]), ProviderDutyController.getMyDuty);
+router.patch('/duty', auth, authorize([Role.PROVIDER]), ProviderDutyController.setMyDuty);
+
+/**
+ * @swagger
+ * /me/heartbeat:
+ *   post:
+ *     summary: Report whether the provider app is open (provider)
+ *     description: >
+ *       Radix sends active=true every minute while the app is open and
+ *       active=false when it goes to the background. Outside the push hours
+ *       (default 9:00-17:00 IST) only on-duty providers seen within the online
+ *       window (default 150 s) are offered complaints; coming online then
+ *       offers them waiting complaints.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [active]
+ *             properties:
+ *               active:
+ *                 type: boolean
+ *     responses:
+ *       200:
+ *         description: Heartbeat recorded — returns { online, isOnDuty, withinPushHours }
+ *       400:
+ *         description: Validation error
+ */
+router.post('/heartbeat', auth, authorize([Role.PROVIDER]), ProviderDutyController.heartbeat);
+
 /**
  * @swagger
  * /me/email:
@@ -203,9 +282,139 @@ router.get('/active-plan', auth, SubscriptionController.activePlanSummary);
 
 router.get('/addresses', auth, AddressController.getAll);
 router.post('/addresses', auth, AddressController.create);
+
+/**
+ * @swagger
+ * /me/addresses/previous:
+ *   get:
+ *     summary: Get own previous addresses
+ *     description: Addresses archived as MOVED or ARCHIVED, newest first. Deleted ones are not included.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200: { description: Previous addresses fetched successfully }
+ */
+// Registered before /addresses/:id so "previous" is not read as an id.
+router.get('/addresses/previous', auth, AddressController.getPrevious);
+
+/**
+ * @swagger
+ * /me/addresses/transfers:
+ *   get:
+ *     summary: Get own move-house history
+ *     description: Each move with its from/to address and the device ids that moved, newest first.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200: { description: Moves fetched successfully }
+ */
+router.get('/addresses/transfers', auth, AddressController.getTransfers);
+
 router.get('/addresses/:id', auth, AddressController.getOne);
 router.put('/addresses/:id', auth, AddressController.update);
+
+/**
+ * @swagger
+ * /me/addresses/{id}:
+ *   delete:
+ *     summary: Delete own address
+ *     description: Soft delete (archiveReason DELETED). Not listed among previous addresses.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Address deleted successfully }
+ *       404: { description: Address not found }
+ *       409: { description: A service request is in progress at this address }
+ */
 router.delete('/addresses/:id', auth, AddressController.remove);
+
+/**
+ * @swagger
+ * /me/addresses/{id}/archive:
+ *   patch:
+ *     summary: Archive own address
+ *     description: Soft delete with archiveReason ARCHIVED; it then appears among previous addresses. Devices stay linked to it.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Address archived successfully }
+ *       404: { description: Address not found }
+ *       409: { description: A service request is in progress at this address }
+ */
+router.patch('/addresses/:id/archive', auth, AddressController.archive);
+
+/**
+ * @swagger
+ * /me/addresses/{id}/restore:
+ *   patch:
+ *     summary: Restore one of own previous addresses
+ *     description: Makes a MOVED or ARCHIVED address active again. Devices are not moved back.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Address restored successfully }
+ *       404: { description: Address not found }
+ */
+router.patch('/addresses/:id/restore', auth, AddressController.restore);
+
+/**
+ * @swagger
+ * /me/addresses/{id}/move:
+ *   post:
+ *     summary: Move house
+ *     description: >
+ *       Moves devices from this address to another of the caller's active addresses, in one transaction,
+ *       and archives this address as MOVED unless archiveOld is false. Complaints are not moved.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [toAddressId]
+ *             properties:
+ *               toAddressId: { type: string }
+ *               deviceIds:
+ *                 type: array
+ *                 items: { type: string }
+ *                 description: Devices to move. Omit to move every active device at this address.
+ *               archiveOld: { type: boolean, default: true }
+ *               note: { type: string, maxLength: 500 }
+ *     responses:
+ *       200: { description: "Moved successfully: { transfer, fromAddress, toAddress }" }
+ *       400: { description: Same address, a device not at this address, or nothing to move }
+ *       404: { description: Address or new address not found }
+ *       409: { description: A service request is in progress at this address or on a selected device }
+ */
+router.post('/addresses/:id/move', auth, AddressController.move);
 
 // ─── Bank account ────────────────────────────────────────────────────────────
 

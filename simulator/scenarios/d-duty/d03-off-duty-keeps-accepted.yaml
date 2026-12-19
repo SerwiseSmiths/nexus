@@ -1,0 +1,27 @@
+id: D-03
+name: Going off duty keeps jobs already accepted
+description: |
+  Ravi accepted a job, then switches off duty for the day. Work in progress
+  stays his; only unanswered offers are withdrawn.
+tags: [duty]
+start: 2026-12-15 11:00
+
+providers:
+  - name: ravi
+    location: { north: 3 }
+  - name: amit
+    location: { north: 9 }
+
+complaints:
+  - name: c1
+
+steps:
+  - raise: c1
+  - accept: ravi
+  - dutyOff: ravi
+  - advance: 10m
+  - expect:
+      - complaint: c1
+        assignedTo: ravi
+      - provider: amit
+        offers: 0
