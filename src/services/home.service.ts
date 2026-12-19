@@ -12,7 +12,6 @@ export class HomeService {
       prisma.walletLedger.aggregate({
         where: {
           userId,
-          isDeleted: false,
           type:      'CREDIT',
           createdAt: { gte: startOfToday },
         },
