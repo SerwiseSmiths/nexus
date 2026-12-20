@@ -1,4 +1,4 @@
-import { ComplaintLogEvent, ComplaintStage, NotificationEventType, NotificationType, PaymentOrderStatus, PaymentProvider, Prisma, QuoteStatus, Role, WorkHistoryEvent } from '@prisma/client';
+import { ComplaintLogEvent, ComplaintStage, DeviceApp, NotificationEventType, NotificationType, PaymentOrderStatus, PaymentProvider, Prisma, QuoteStatus, Role, WorkHistoryEvent } from '@prisma/client';
 import type { Complaint, Quote } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import jwt from 'jsonwebtoken';
@@ -161,6 +161,9 @@ function generateQrExpiry(): Date {
 // the configured timeout and the assignment sweep moves it on.
 // ---------------------------------------------------------------------------
 
+// A job offer on a complaint in one of these stages can't be answered.
+const CLOSED_STAGES: ComplaintStage[] = [ComplaintStage.COMPLETED, ComplaintStage.REJECTED];
+
 function offerDeadline(from: Date = new Date()): Date {
   return new Date(from.getTime() + getAssignmentSettings().offerTimeoutMinutes * 60 * 1000);
 }
@@ -180,7 +183,29 @@ function offerDeadline(from: Date = new Date()): Date {
 // ---------------------------------------------------------------------------
 
 const ASSIGNMENT_ACTION_PURPOSE = 'assignment-action';
-const ASSIGNMENT_ACTION_EXPIRY = '15m';
+// At least 15 minutes, and always longer than the offer itself: the offer
+// timeout is a config value, and a token that expired before the offer did
+// made the floating card's Accept fail with "offer expired" on a live offer.
+function assignmentActionExpirySeconds(): number {
+  return Math.max(15 * 60, (getAssignmentSettings().offerTimeoutMinutes + 5) * 60);
+}
+
+// Tells the provider's phone to drop the job-offer alert for a complaint that
+// is no longer theirs to answer (offer expired, withdrawn, reassigned or the
+// complaint was cancelled). The realtime `complaint:unassigned` event only
+// reaches a running JS runtime — with radix killed or its socket dead, the
+// native ringer / "missed offer" notification stayed up and Accept then 409'd.
+// This silent push reaches radix's native receiver even when the app is killed.
+function notifyOfferClosed(providerId: string, complaintId: string, reason: string): void {
+  emit(() =>
+    NotificationService.sendSilentData({
+      userId:     providerId,
+      app:        DeviceApp.RADIX,
+      data:       { type: NotificationType.COMPLAINT, event: 'complaint_offer_closed', complaintId, reason },
+      ttlSeconds: 15 * 60,
+    }),
+  );
+}
 
 function assignmentActionSecret(): jwt.Secret {
   return `${config.jwt.secret}:${ASSIGNMENT_ACTION_PURPOSE}`;
@@ -873,6 +898,14 @@ export class ComplaintService {
       ),
     );
 
+    // Cancelled while a provider's offer was still unanswered: close the
+    // popup / ringer on their phone (the accept endpoint now refuses it too).
+    if (stage === ComplaintStage.REJECTED && complaint.providerId && !complaint.providerAccepted) {
+      const offeredTo = complaint.providerId;
+      emit(() => RealtimeService.emitProviderUnassigned(offeredTo, updated as unknown as Record<string, unknown>));
+      notifyOfferClosed(offeredTo, complaintId, 'cancelled');
+    }
+
     const notifCopy = STAGE_NOTIFICATIONS[stage];
     if (notifCopy) {
       emit(() =>
@@ -972,6 +1005,18 @@ export class ComplaintService {
       );
     }
 
+    // The previous holder hadn't answered their offer yet: their phone may
+    // still be ringing (or showing the missed-offer notification). Covers a
+    // reassignment to someone else, and a force assignment to the same
+    // provider (now accepted on their behalf — nothing left to answer).
+    if (
+      previousProviderId &&
+      !complaint.providerAccepted &&
+      (previousProviderId !== providerId || force)
+    ) {
+      notifyOfferClosed(previousProviderId, complaintId, previousProviderId === providerId ? 'force-assigned' : 'reassigned');
+    }
+
     if (force) {
       // Customer + watchtower hear about the assignment as usual; the provider
       // gets NO `complaint:assigned` (that drives radix's accept/reject popup),
@@ -1002,6 +1047,7 @@ export class ComplaintService {
       return updated;
     }
 
+    const offerExpiresAt = data.assignmentDeadline as Date;
     emit(() => RealtimeService.emitProviderAssigned(updated as unknown as Record<string, unknown>));
     // Always pushed, alongside the realtime broadcast above. This used to be
     // skipped whenever RealtimeService.isProviderOnline() saw the provider's
@@ -1022,11 +1068,17 @@ export class ComplaintService {
         // Data-only — lets the provider app show a full-screen incoming-job
         // popup even when backgrounded/locked, instead of a plain tray notification.
         dataOnly:    true,
+        // FCM drops the push if the phone can't be reached before the offer
+        // ends (Doze, no signal) instead of ringing for a dead offer later.
+        ttlSeconds:  Math.max(60, Math.round((offerExpiresAt.getTime() - Date.now()) / 1000)),
         // actionToken lets radix's native floating popup accept/reject
         // without opening the app — see respondToAssignmentWithToken.
+        // offerExpiresAt (epoch ms) lets radix stop alerting once the offer
+        // has ended and skip a push that arrives late.
         metadata:    {
-          event:       'complaint_assigned',
-          actionToken: ComplaintService.issueAssignmentActionToken(complaintId, providerId),
+          event:          'complaint_assigned',
+          actionToken:    ComplaintService.issueAssignmentActionToken(complaintId, providerId),
+          offerExpiresAt: String(offerExpiresAt.getTime()),
           ...assignmentPushDetails(updated),
         },
       }),
@@ -1050,8 +1102,15 @@ export class ComplaintService {
   // before that change; each claimed one gets a normal offer deadline so it
   // still expires if ignored. Kept because installed radix builds call it.
   // No realtime/push emit here — the REST response is the delivery.
+  //
+  // Also returns every offer that is live right now and still unanswered
+  // (added 2026-12-20). Radix calls this on every app open/resume, so an
+  // offer whose ringer timed out (45 s) or whose push never arrived pops up
+  // again the moment the provider opens the app, for as long as it is still
+  // theirs to answer — before, it was only findable by opening the job list.
   static async claimPendingAssignments(providerId: string): Promise<ComplaintWithRelations[]> {
-    const complaints = await prisma.complaint.findMany({
+    const now = new Date();
+    const legacy = await prisma.complaint.findMany({
       where: {
         providerId,
         assignmentPending: true,
@@ -1061,22 +1120,37 @@ export class ComplaintService {
       orderBy: { createdAt: 'asc' },
       include: COMPLAINT_INCLUDE,
     });
-    if (complaints.length === 0) return [];
 
-    await prisma.complaint.updateMany({
-      where: { id: { in: complaints.map((c) => c.id) } },
-      data: { assignmentPending: false, assignmentDeadline: offerDeadline() },
-    });
-
-    for (const complaint of complaints) {
-      await logComplaintEvent({
-        complaintId: complaint.id,
-        event: 'ASSIGNMENT_POPUP_DELIVERED',
-        metadata: { providerId },
+    if (legacy.length > 0) {
+      await prisma.complaint.updateMany({
+        where: { id: { in: legacy.map((c) => c.id) } },
+        data: { assignmentPending: false, assignmentDeadline: offerDeadline(now) },
       });
+
+      for (const complaint of legacy) {
+        await logComplaintEvent({
+          complaintId: complaint.id,
+          event: 'ASSIGNMENT_POPUP_DELIVERED',
+          metadata: { providerId },
+        });
+      }
     }
 
-    return complaints;
+    const live = await prisma.complaint.findMany({
+      where: {
+        providerId,
+        providerAccepted:   false,
+        assignmentPending:  false,
+        assignmentDeadline: { gt: now },
+        stage:              ComplaintStage.ENTRANCE,
+        isDeleted:          false,
+        id:                 { notIn: legacy.map((c) => c.id) },
+      },
+      orderBy: { assignmentDeadline: 'asc' },
+      include: COMPLAINT_INCLUDE,
+    });
+
+    return [...legacy, ...live];
   }
 
   // Takes an unanswered offer back from its provider: clears the assignment,
@@ -1107,6 +1181,8 @@ export class ComplaintService {
     if (count === 0) return false;
 
     await logComplaintEvent({ complaintId, event, metadata: { providerId, reason } });
+    // Reaches the phone even with radix killed (the realtime event below doesn't).
+    notifyOfferClosed(providerId, complaintId, event === 'ASSIGNMENT_OFFER_EXPIRED' ? 'expired' : 'withdrawn');
     const updated = await prisma.complaint.findUnique({ where: { id: complaintId }, include: COMPLAINT_INCLUDE });
     if (updated) {
       // Drops the job from their list and closes an open popup/ringer.
@@ -1172,12 +1248,15 @@ export class ComplaintService {
     if (!complaint) throw new ApiError(404, 'Complaint not found or not assigned to you');
 
     if (complaint.providerAccepted) throw new ApiError(400, 'Assignment already accepted');
+    // A complaint cancelled while the offer was still ringing kept its
+    // providerId, so the provider could "accept" a cancelled job.
+    if (CLOSED_STAGES.includes(complaint.stage)) throw new ApiError(409, 'This job is no longer available');
 
     // Guarded on the offer still being theirs and un-accepted: if the sweep
     // expired it (or it was withdrawn) between the read above and this write,
     // the accept must not land on a complaint that's no longer theirs.
     const { count } = await prisma.complaint.updateMany({
-      where: { id: complaintId, providerId, providerAccepted: false, isDeleted: false },
+      where: { id: complaintId, providerId, providerAccepted: false, isDeleted: false, stage: { notIn: CLOSED_STAGES } },
       data: {
         providerAccepted:   true,
         providerAcceptedAt: new Date(),
@@ -1230,12 +1309,14 @@ export class ComplaintService {
     // provider's behalf and can't be declined. Same check the token path
     // (respondToAssignmentWithToken) already makes.
     if (complaint.providerAccepted) throw new ApiError(409, 'You have already accepted this job');
+    // Declining a cancelled job would re-run auto-assignment on it.
+    if (CLOSED_STAGES.includes(complaint.stage)) throw new ApiError(409, 'This job is no longer available');
 
     // Same guard as acceptAssignment — a reject racing the sweep must not
     // clear a complaint that has already moved on to someone else.
     const rejected = await prisma.$transaction(async (tx) => {
       const res = await tx.complaint.updateMany({
-        where: { id: complaintId, providerId, providerAccepted: false, isDeleted: false },
+        where: { id: complaintId, providerId, providerAccepted: false, isDeleted: false, stage: { notIn: CLOSED_STAGES } },
         data: {
           providerId:         null,
           providerAccepted:   false,
@@ -1297,7 +1378,7 @@ export class ComplaintService {
     return jwt.sign(
       { purpose: ASSIGNMENT_ACTION_PURPOSE, complaintId, providerId },
       assignmentActionSecret(),
-      { expiresIn: ASSIGNMENT_ACTION_EXPIRY },
+      { expiresIn: assignmentActionExpirySeconds() },
     );
   }
 
@@ -2622,6 +2703,13 @@ export class ComplaintService {
 
     // Drops the job off the assigned provider's list (admin delete from watchtower).
     emit(() => RealtimeService.emitComplaintUpdated(deleted as unknown as Record<string, unknown>));
+
+    // Deleted (e.g. by the customer) while the offer was still ringing.
+    if (complaint.providerId && !complaint.providerAccepted) {
+      const offeredTo = complaint.providerId;
+      emit(() => RealtimeService.emitProviderUnassigned(offeredTo, deleted as unknown as Record<string, unknown>));
+      notifyOfferClosed(offeredTo, complaintId, 'deleted');
+    }
 
     return deleted;
   }

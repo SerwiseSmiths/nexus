@@ -5,7 +5,14 @@ import prisma from '@/services/prisma.service';
 import { AppContext } from '@/types/appContext';
 import { ApiError } from '@/utils/apiResponse';
 import { logger } from '@/utils/logger';
-import type { SendNotificationInput, RegisterDeviceTokenInput } from '@/types/notification.types';
+import type { SendNotificationInput, SendSilentDataInput, RegisterDeviceTokenInput } from '@/types/notification.types';
+
+// FCM error codes meaning the token itself is dead (app uninstalled, token
+// rotated) — that token is switched off so later sends skip it.
+const INVALID_TOKEN_CODES = [
+  'messaging/invalid-registration-token',
+  'messaging/registration-token-not-registered',
+];
 
 // serwise and radix are separate Firebase projects — an FCM token is only
 // ever valid for the app it was issued to, so the app is derived from the
@@ -83,6 +90,7 @@ export class NotificationService {
     complaintId,
     metadata,
     dataOnly,
+    ttlSeconds,
   }: SendNotificationInput) {
     // Persist notification record first
     const notification = await prisma.notification.create({
@@ -168,32 +176,26 @@ export class NotificationService {
           tokens,
           ...(!dataOnly && { notification: { title, body } }),
           data:         fcmData,
-          android:      { priority: 'high' },
-          apns:         { payload: { aps: { contentAvailable: true } } },
+          android:      { priority: 'high', ...(ttlSeconds && { ttl: ttlSeconds * 1000 }) },
+          // Android gets data-only pushes so radix's own code can ring and
+          // show the full-screen job card. iOS has no such native path: a
+          // content-available-only push is silent and heavily throttled, so
+          // iOS providers saw nothing at all for a job offer. Give iOS a real
+          // alert instead (Android ignores the apns block).
+          apns: {
+            ...(ttlSeconds && {
+              headers: { 'apns-expiration': String(Math.floor(Date.now() / 1000) + ttlSeconds) },
+            }),
+            payload: {
+              aps: dataOnly
+                ? { alert: { title, body }, sound: 'default', contentAvailable: true }
+                : { contentAvailable: true },
+            },
+          },
         });
 
         totalSuccess += response.successCount;
-
-        // Deactivate stale tokens
-        response.responses.forEach((r, i) => {
-          const invalidCodes = [
-            'messaging/invalid-registration-token',
-            'messaging/registration-token-not-registered',
-          ];
-          if (!r.success && r.error?.code) {
-            logger.warn('[FCM] Token delivery failed', {
-              notificationId: notification.id,
-              deviceApp,
-              token:          tokens[i],
-              errorCode:      r.error.code,
-            });
-            if (invalidCodes.includes(r.error.code)) {
-              prisma.deviceToken
-                .update({ where: { token: tokens[i] }, data: { isActive: false } })
-                .catch(() => {});
-            }
-          }
-        });
+        this.deactivateDeadTokens(response.responses, tokens, { notificationId: notification.id, deviceApp });
 
         logger.info('[FCM] Push result', {
           notificationId: notification.id,
@@ -212,6 +214,54 @@ export class NotificationService {
     });
 
     return notification;
+  }
+
+  // Data-only, invisible to the user, no Notification row — see
+  // SendSilentDataInput. Best effort: never throws.
+  static async sendSilentData({ userId, app, data, ttlSeconds }: SendSilentDataInput): Promise<void> {
+    try {
+      const rows = await prisma.deviceToken.findMany({
+        where:  { userId, app, isActive: true },
+        select: { token: true },
+      });
+      const tokens = rows.map(r => r.token);
+      if (tokens.length === 0) return;
+
+      const messaging = this.getMessaging(app);
+      if (!messaging) return;
+
+      const response = await messaging.sendEachForMulticast({
+        tokens,
+        data,
+        android: { priority: 'high', ...(ttlSeconds && { ttl: ttlSeconds * 1000 }) },
+        apns:    {
+          headers: { 'apns-push-type': 'background', 'apns-priority': '5' },
+          payload: { aps: { contentAvailable: true } },
+        },
+      });
+      this.deactivateDeadTokens(response.responses, tokens, { userId, deviceApp: app, silent: true });
+      logger.info('[FCM] Silent data push sent', {
+        userId, deviceApp: app, event: data.event, successCount: response.successCount, failureCount: response.failureCount,
+      });
+    } catch (err) {
+      logger.error('[FCM] Silent data push failed', { userId, deviceApp: app, event: data.event, err });
+    }
+  }
+
+  private static deactivateDeadTokens(
+    responses: admin.messaging.SendResponse[],
+    tokens: string[],
+    context: Record<string, unknown>,
+  ): void {
+    responses.forEach((r, i) => {
+      if (r.success || !r.error?.code) return;
+      logger.warn('[FCM] Token delivery failed', { ...context, token: tokens[i], errorCode: r.error.code });
+      if (INVALID_TOKEN_CODES.includes(r.error.code)) {
+        prisma.deviceToken
+          .update({ where: { token: tokens[i] }, data: { isActive: false } })
+          .catch(() => {});
+      }
+    });
   }
 
   // ─── Query ─────────────────────────────────────────────────────────────────

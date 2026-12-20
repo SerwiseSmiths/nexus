@@ -18,6 +18,21 @@ export interface SendNotificationInput {
   // full-screen incoming-job intent. title/body are passed through in `data`
   // instead, so the client can render its own notification.
   dataOnly?:    boolean;
+  // How long FCM may hold the message for an offline phone before dropping
+  // it (android.ttl / apns-expiration). Unset = FCM's default of 4 weeks,
+  // which is wrong for anything time-limited: a job offer that reaches a
+  // phone after it expired rings for a job that's already gone.
+  ttlSeconds?:  number;
+}
+
+// A data-only signal for the app's own code, never shown to the user and not
+// stored as a Notification row (it isn't something to list in the app's
+// notification screen) — e.g. "close the job-offer alert for this complaint".
+export interface SendSilentDataInput {
+  userId:      string;
+  app:         DeviceApp;
+  data:        Record<string, string>;
+  ttlSeconds?: number;
 }
 
 export interface RegisterDeviceTokenInput {

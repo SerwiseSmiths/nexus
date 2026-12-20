@@ -144,6 +144,19 @@ Answers "did the provider's phone get the job offer, show it, did they open it, 
 - **Device clock.** `occurredAt` is the phone's clock, clamped to now if it is >5 min in the future or >7 days old. `createdAt` is when nexus received it.
 - **Limits.** DISPLAYED is not proof of being seen: native DELIVERED/DISPLAYED carry `meta.screenOn` / `meta.locked` as the best proxy. iOS has no native ringer, so expect mostly OPENED + server events there. Providers on an app build without this tracking produce no device events at all (watchtower: "No device report").
 
+### 5.4 Job-offer notification lifecycle (added 2026-12-20)
+
+What the provider's phone is told, and when (`assignProvider`, `takeBackOffer`, `updateStage`, `deleteComplaint`):
+
+| Moment | Realtime (`provider:{id}`) | FCM to radix |
+|---|---|---|
+| Offer made | `complaint:assigned` | data-only `complaint_assigned` + `actionToken`, `offerExpiresAt`, card details; TTL = time left; iOS alert |
+| Force-assigned | `complaint:updated` | plain tray "Job Assigned to You" |
+| Offer expired / withdrawn / reassigned away / force-assigned to the same provider / complaint cancelled or deleted while unanswered | `complaint:unassigned` | silent `complaint_offer_closed` (`complaintId`, `reason`) |
+| Accepted / rejected | — (the answering device closes its own alert) | — |
+
+Radix (native `JobAssignmentPushReceiver` / `JobAssignmentRingerService`): rings ≤ 45 s (less if the offer ends sooner), then leaves a silent "Missed job offer — respond by HH:MM" notification that removes itself at `offerExpiresAt`; skips a push arriving > 60 s after `offerExpiresAt`; `complaint_offer_closed` stops the ringer / removes the missed notification **only for that complaint**. JS re-fetches `/assignment/pending` on every resume and closes the popup when the offer is gone (accept/reject 400/404/409, deadline passed, or fetched complaint no longer an open offer).
+
 ## 6. Quote Flow
 
 `Quote` is 1:1 with `Complaint` (unique `complaintId`). `addQuote` (assigned provider, **or ADMIN acting on the provider's behalf — added 2026-09-13, see §6.1**; must be `QR_VALIDATED`/`ESTIMATION`) upserts the quote, computes `totalAmount` from line items, force-advances the complaint to `APPROVAL`.
@@ -300,7 +313,8 @@ Several schema fields had **no custom message at all** before this pass and woul
 - [ ] **Pool dispatch is coalesced per instance only.** Two Vercel instances (e.g. the scheduler call and a provider going on duty) can still match at the same time. `onlyIfUnassigned` stops a double assignment of one complaint, and `hasPendingOffer` narrows the window for one provider getting two offers, but does not close it.
 - [ ] **The sweep needs a scheduler on Vercel** — decided 2026-12-14: cron-job.org, setup in `docs/assignment-sweep-cron.md` (secrets in Remote Config `PROD_/DEV_CRON_SECRET` + local `.env.prod`/`.env.dev`; Vercel env `CRON_SECRET` set on `nexus` + `nexus-dev`). Remaining: deploy, then create the cron-job.org jobs. Nothing expires offers or re-offers waiting complaints in production until something calls `/jobs/assignment-sweep` every minute with `CRON_SECRET` set (Vercel Cron needs a paid plan for per-minute schedules; otherwise an external scheduler). Going on duty still dispatches waiting complaints without it.
 - [ ] **Overlapping sweeps across instances aren't locked.** The per-instance `running` flag stops one process overlapping itself; two Vercel instances can still run at once. Every write is guarded (no double assignment), so the cost is redundant work only.
-- [ ] **Native ringer with the app killed.** When an offer is taken back, radix closes the popup and stops the ringer via `complaint:unassigned` — but only if the JS runtime is alive. With the app fully killed the native ringer keeps going until its own timeout, and a tap on Accept then gets 409.
+- [x] ~~**Native ringer with the app killed.**~~ Fixed 2026-12-20: the silent `complaint_offer_closed` push reaches radix's native receiver with the app killed (§5.4). Still needs the radix native build that handles it.
+- [ ] **One FCM token per provider.** `registerDeviceToken` deletes the provider's other radix tokens, so only the most recently opened phone gets offers. Radix re-registers on resume (every 6 h), so the phone in use wins back within that window. Decide whether providers may use two phones.
 - [ ] **Provider location quality.** Range matching uses `currentAddress` coordinates; an address typed by hand in watchtower (not picked from autocomplete) has none and falls back to city-name matching. A provider with no current address at all is never auto-offered complaints that have a location.
 - [ ] **No server-side TIMED_OUT funnel event for an expired offer** — the expiry is on `ComplaintLog` (`ASSIGNMENT_OFFER_EXPIRED`) only, to avoid colliding with the device-reported `TIMED_OUT` (one row per push + event).
 - [ ] **CMS lookup fallback on a deleted/renamed part silently keeps the client's value.** If `fetchPartByDocumentId` 404s (the part was removed/unpublished between the client reading it and submitting), `addQuote` falls back to the client-submitted `name`/`unitPrice` instead of erroring — trades a hard failure for quietly weakening the "server always resolves the true price" guarantee in that one edge case.
@@ -366,6 +380,14 @@ src/tests/dbHelpers.ts                  — resetAllTestTables, extended for Quo
 ---
 
 ## 14. Change Log
+
+- **2026-12-20** — Job-offer notification lifecycle fixes (§5.4; radix needs a new **native** build for the Android parts, JS parts can go by OTA):
+  - The offer push carries `offerExpiresAt` (epoch ms) and an FCM TTL equal to the time left (`ttlSeconds` → `android.ttl` / `apns-expiration`); before, FCM could hold it up to 4 weeks and a dozing phone rang for a dead offer. Data-only pushes now also carry an `apns` alert, so iOS shows offers at all (before: a silent content-available push).
+  - New silent push `complaint_offer_closed` (`NotificationService.sendSilentData`, no `Notification` row) whenever an unanswered offer ends without the provider: expired, withdrawn (off duty), reassigned, force-assigned to the same provider, complaint cancelled (`PATCH /:id/stage` → `REJECTED`, which now also sends `complaint:unassigned`) or deleted. Closes the Known Gap "Native ringer with the app killed".
+  - `acceptAssignment` / `rejectAssignment` refuse `COMPLETED` / `REJECTED` complaints (409 `"This job is no longer available"`) — a provider could accept a job cancelled while it was ringing.
+  - `GET /assignment/pending` (`claimPendingAssignments`) also returns live unanswered offers, so radix re-shows a missed offer on every app open.
+  - Action token lifetime = max(15 min, offer timeout + 5 min) — was a fixed 15 min, shorter than the offer if the timeout is raised.
+  - Tests: `offer-notifications.test.ts` (10).
 
 - **2026-12-19** — Assignment simulator + test plan, and a waiting-reason fix:
   - New `nexus/simulator/` (`yarn sim`): runs YAML scenarios through the real assignment code on a simulated clock and a local `nexus_sim` DB (push/realtime/Telegram recorded, not sent). 41 predefined cases (A–H), also run by Jest (`src/tests/simulator/scenarios.test.ts`). Guide `simulator/README.md`; plan `docs/testing/assignment-test-plan.md`; generated catalog `docs/testing/assignment-test-cases.md` (`yarn sim:catalog`).
