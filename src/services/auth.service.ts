@@ -12,18 +12,10 @@ import { generateUniqueReferralCode } from "../utils/referralCode";
 import { StrapiService } from '@/services/strapi.service';
 import { WalletService } from '@/services/wallet.service';
 import { TelegramService } from '@/services/telegram.service';
+import { StaticOtpService } from '@/services/static-otp.service';
 
 const OTP_TTL_MINUTES = 10;
 const OTP_MAX_ATTEMPTS = 5;
-
-const TEST_PHONES: Record<string, string> = {
-  "1234567890": "123456",
-  "9112345678": "123456",
-  "9101234567": "123456",
-  "7016301968": "123456",
-  "9824157811": "123456",
-
-};
 
 export class AuthService {
   static async generateOtp(phoneNo: string) {
@@ -49,9 +41,9 @@ export class AuthService {
       },
     });
 
-    // Send via HanuOTP if not a test phone
-    if (phoneNo in TEST_PHONES) {
-      logger.info(`[TEST] OTP for ${phoneNo}: ${TEST_PHONES[phoneNo]}`);
+    // Send via HanuOTP unless the number has a static OTP (watchtower → Static OTPs)
+    if (await StaticOtpService.findActiveCode(phoneNo)) {
+      logger.info(`generateOtp: ${phoneNo} has a static OTP, no SMS sent`);
     } else {
       logger.info(`generateOtp: requesting HanuOTP send for ${phoneNo}`);
       const result = await sendOtpSms({
@@ -70,7 +62,7 @@ export class AuthService {
     return { ttlMinutes: OTP_TTL_MINUTES };
   }
 
-  static async verifyOtp(phoneNo: string, otp: string, role: Role = Role.CUSTOMER) {
+  static async verifyOtp(phoneNo: string, otp: string) {
     const record = await prisma.otp.findUnique({ where: { phoneNo } });
 
     if (!record) {
@@ -86,7 +78,7 @@ export class AuthService {
       throw new ApiError(429, "Maximum OTP attempts exceeded");
     }
 
-    const isMatch = (phoneNo in TEST_PHONES && otp === TEST_PHONES[phoneNo]) ||
+    const isMatch = otp === (await StaticOtpService.findActiveCode(phoneNo)) ||
       (await bcrypt.compare(otp, record.otp));
 
     if (!isMatch) {
@@ -108,10 +100,10 @@ export class AuthService {
       const referralCode = await generateUniqueReferralCode();
       user = await prisma.$transaction(async (tx) => {
         const created = await tx.user.create({
-          data: { phoneNo, role, referralCode },
+          data: { phoneNo, role: Role.CUSTOMER, referralCode },
         });
         await tx.wallet.create({
-          data: { userId: created.id, walletType: role === Role.PROVIDER ? WalletType.PROVIDER : WalletType.CUSTOMER },
+          data: { userId: created.id, walletType: WalletType.CUSTOMER },
         });
         return created;
       });
@@ -279,7 +271,7 @@ export class AuthService {
     }
 
     const isMatch =
-      (phoneNo in TEST_PHONES && otp === TEST_PHONES[phoneNo]) ||
+      otp === (await StaticOtpService.findActiveCode(phoneNo)) ||
       (await bcrypt.compare(otp, record.otp));
 
     if (!isMatch) {

@@ -44,8 +44,8 @@ export const moveAddressSchema = z.object({
 });
 
 // 10 plain digits, no country code/spaces/punctuation — matches the format already
-// assumed everywhere else (TEST_PHONES, HanuOTP normalization). Deliberately not
-// restricted to the [6-9] Indian mobile prefix range: TEST_PHONES includes
+// assumed everywhere else (static OTPs, HanuOTP normalization). Deliberately not
+// restricted to the [6-9] Indian mobile prefix range: the static OTP list includes
 // "1234567890", which must keep working in every environment including prod.
 const PHONE_REGEX = /^\d{10}$/;
 const OTP_REGEX = /^\d{6}$/;

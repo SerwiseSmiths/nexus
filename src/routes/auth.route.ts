@@ -45,7 +45,7 @@ router.post("/request-otp", AuthController.requestOtp);
  *                 type: string
  *               role:
  *                 type: string
- *                 enum: [PROVIDER, CUSTOMER, ADMIN]
+ *                 enum: [CUSTOMER]
  *     responses:
  *       200:
  *         description: Login successful

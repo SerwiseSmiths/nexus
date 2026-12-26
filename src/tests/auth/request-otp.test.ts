@@ -59,7 +59,8 @@ describe('POST /api/auth/request-otp', () => {
     }
   );
 
-  it('never calls the SMS provider for known test phone numbers, in any environment', async () => {
+  it('never calls the SMS provider for a number with a static OTP', async () => {
+    await prisma.staticOtp.create({ data: { phoneNo: '1234567890', otp: '123456' } });
     const res = await testRequest(app)
       .post('/api/auth/request-otp')
       .send({ phoneNo: '1234567890' });

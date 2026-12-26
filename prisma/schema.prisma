@@ -373,6 +373,21 @@ model Otp {
   createdAt DateTime @default(now())
 }
 
+// Phone numbers that log in to serwise, radix and the website with a fixed code
+// instead of an SMS (team testing, app-store review). Managed from watchtower →
+// Static OTPs. Plain text on purpose: admins have to be able to read it back.
+model StaticOtp {
+  id        String   @id @default(uuid())
+  // Soft-deleted rows are renamed to "deleted_<phone>_<id>" so the number can be added again.
+  phoneNo   String   @unique
+  otp       String
+  label     String?
+  isActive  Boolean  @default(true)
+  isDeleted Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
 model Address {
   id                 String           @id @default(uuid())
   userId             String

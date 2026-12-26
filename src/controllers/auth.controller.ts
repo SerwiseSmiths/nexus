@@ -36,8 +36,12 @@ export class AuthController {
       if (!isValidOtp(otp)) {
         return ApiResponse.error(res, 400, "Please enter a valid 6-digit OTP");
       }
+      // Public endpoint: it only ever signs up customers. Providers and admins are added by an admin.
+      if (role != null && role !== Role.CUSTOMER) {
+        return ApiResponse.error(res, 400, "Invalid role");
+      }
 
-      const result = await AuthService.verifyOtp(phoneNo, otp, role as Role);
+      const result = await AuthService.verifyOtp(phoneNo, otp);
       return ApiResponse.success(res, 200, "Login successful", result);
     } catch (error: any) {
       next(error);

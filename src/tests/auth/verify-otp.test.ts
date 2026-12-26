@@ -137,6 +137,25 @@ describe('POST /api/auth/verify-otp', () => {
     expect(Number(wallet?.balance)).toBe(50);
   });
 
+  it.each(['ADMIN', 'PROVIDER', 'admin', 'NOPE', '', ['ADMIN']])('refuses to sign up with role %j', async (role) => {
+    await seedOtp(PHONE, OTP);
+
+    const res = await testRequest(app).post('/api/auth/verify-otp').send({ phoneNo: PHONE, otp: OTP, role });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('Invalid role');
+    expect(await prisma.user.count({ where: { phoneNo: PHONE } })).toBe(0);
+  });
+
+  it('still signs up with role CUSTOMER, which the app and website send', async () => {
+    await seedOtp(PHONE, OTP);
+
+    const res = await testRequest(app).post('/api/auth/verify-otp').send({ phoneNo: PHONE, otp: OTP, role: 'CUSTOMER' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.user.role).toBe(Role.CUSTOMER);
+  });
+
   it('logs in an existing user without creating a duplicate account, and sends a "new sign-in" push', async () => {
     await prisma.user.create({ data: { phoneNo: PHONE, role: Role.CUSTOMER } });
     await seedOtp(PHONE, OTP);
@@ -154,19 +173,20 @@ describe('POST /api/auth/verify-otp', () => {
     );
   });
 
-  it('accepts the hardcoded test-phone OTP (123456) without ever requiring a real OTP request, in this environment', async () => {
+  it('still requires a prior OTP request for a number with a static OTP', async () => {
+    await prisma.staticOtp.create({ data: { phoneNo: '1234567890', otp: '123456' } });
+
     const res = await testRequest(app)
       .post('/api/auth/verify-otp')
       .send({ phoneNo: '1234567890', otp: '123456' });
 
-    // Test phones bypass OTP-record lookup entirely only when combined with a
-    // prior /request-otp call (which creates the Otp row); calling verify-otp
-    // directly without requesting first still 400s since no record exists.
+    // /request-otp creates the Otp row; without it there is nothing to verify against.
     expect(res.status).toBe(400);
     expect(res.body.message).toBe('OTP not found or expired');
   });
 
-  it('logs in successfully via a test phone once an OTP record exists, using the fixed code regardless of the stored hash', async () => {
+  it('logs in with the static OTP once an OTP record exists, regardless of the stored hash', async () => {
+    await prisma.staticOtp.create({ data: { phoneNo: '1234567890', otp: '123456' } });
     await seedOtp('1234567890', 'irrelevant-because-test-phone');
 
     const res = await testRequest(app)
