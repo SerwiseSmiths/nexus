@@ -1223,17 +1223,17 @@ export class ComplaintService {
     return missedBy;
   }
 
-  // A provider went off duty: every offer they haven't answered is withdrawn
+  // A provider went off duty (or was deleted): every offer they haven't answered is withdrawn
   // (no penalty) and re-offered to someone else. Jobs they already accepted
   // stay theirs.
-  static async withdrawPendingOffers(providerId: string): Promise<void> {
+  static async withdrawPendingOffers(providerId: string, reason = 'provider went off duty'): Promise<void> {
     const pending = await prisma.complaint.findMany({
       where:  { providerId, providerAccepted: false, stage: ComplaintStage.ENTRANCE, isDeleted: false },
       select: { id: true },
     });
     for (const { id } of pending) {
       const taken = await ComplaintService.takeBackOffer(
-        id, providerId, 'ASSIGNMENT_OFFER_WITHDRAWN', 'provider went off duty',
+        id, providerId, 'ASSIGNMENT_OFFER_WITHDRAWN', reason,
       );
       if (taken) emit(() => ComplaintService.autoAssignProvider(id));
     }

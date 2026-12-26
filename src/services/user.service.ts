@@ -1,8 +1,9 @@
-import { ComplaintStage, DeviceType, Prisma, Role, SubscriptionStatus, WalletType } from '@prisma/client';
+import { ComplaintStage, DeviceType, DutyActor, PayoutRequestStatus, Prisma, Role, SubscriptionStatus, WalletType } from '@prisma/client';
 import prisma from '@/services/prisma.service';
 import { UploadService } from '@/services/upload.service';
 import { AddressService } from '@/services/address.service';
 import { BankService } from '@/services/bank.service';
+import { ComplaintService } from '@/services/complaint.service';
 import { DeviceTypeGroupService } from '@/services/device-type-group.service';
 import { ProviderSignupService } from '@/services/provider-signup.service';
 import { ApiError } from '@/utils/apiResponse';
@@ -19,6 +20,7 @@ import type {
   ProviderAddressInput,
   CreateCustomerInput,
   UpdateCustomerInput,
+  DeleteAccountInput,
 } from '@/types/user.types';
 
 // A non-terminal complaint still assigned past this many hours counts as "overdue"
@@ -708,6 +710,84 @@ export class UserService {
       ? await prisma.user.findUniqueOrThrow({ where: { id: providerId }, select: PROVIDER_DETAIL_SELECT })
       : updated;
     return { ...flattenProviderDetail(final), stats };
+  }
+
+  // ─── Account deletion (admin) ──────────────────────────────────────────────
+
+  // What stops an account being deleted: work or money someone else is waiting
+  // on. An offer the provider hasn't answered doesn't count — it is withdrawn.
+  private static async getDeletionBlockers(
+    db: Prisma.TransactionClient,
+    userId: string,
+    role: DeleteAccountInput['role'],
+  ): Promise<string[]> {
+    const [openTickets, openPayouts] = await Promise.all([
+      db.complaint.count({
+        where: {
+          isDeleted: false,
+          stage:     { notIn: [ComplaintStage.COMPLETED, ComplaintStage.REJECTED] },
+          ...(role === Role.CUSTOMER
+            ? { userId }
+            : { providerId: userId, NOT: { providerAccepted: false, stage: ComplaintStage.ENTRANCE } }),
+        },
+      }),
+      db.payoutRequest.count({
+        where: { userId, isDeleted: false, status: { in: [PayoutRequestStatus.PENDING, PayoutRequestStatus.APPROVED] } },
+      }),
+    ]);
+
+    return [
+      ...(openTickets > 0 ? [`${openTickets} open ticket${openTickets > 1 ? 's' : ''}`] : []),
+      ...(openPayouts > 0 ? [`${openPayouts} unpaid payout request${openPayouts > 1 ? 's' : ''}`] : []),
+    ];
+  }
+
+  // Soft delete: tickets, addresses and the wallet ledger stay. phoneNo and
+  // email are unique across deleted rows too, and customer sign-in looks the
+  // account up by phone alone, so both are released here — signing in with the
+  // number again starts a new account instead of reopening this one.
+  static async deleteAccount({ userId, role, actorId }: DeleteAccountInput): Promise<void> {
+    await prisma.$transaction(async (tx) => {
+      const user = await tx.user.findFirst({
+        where:  { id: userId, role, isDeleted: false },
+        select: { phoneNo: true },
+      });
+      if (!user) throw new ApiError(404, `${role === Role.PROVIDER ? 'Provider' : 'Customer'} not found`);
+
+      const blockers = await UserService.getDeletionBlockers(tx, userId, role);
+      if (blockers.length > 0) {
+        throw new ApiError(409, `This ${role.toLowerCase()} can't be deleted while they have ${blockers.join(' and ')}`);
+      }
+
+      const { count } = await tx.user.updateMany({
+        where: { id: userId, role, isDeleted: false },
+        data:  {
+          isDeleted: true,
+          isActive:  false,
+          phoneNo:   `deleted_${user.phoneNo}_${userId}`,
+          email:     null,
+        },
+      });
+      if (count === 0) throw new ApiError(409, 'This account was just changed — refresh and try again');
+
+      await tx.refreshToken.deleteMany({ where: { userId } });
+      await tx.deviceToken.deleteMany({ where: { userId } });
+
+      if (role === Role.PROVIDER) {
+        const now = new Date();
+        await tx.providerProfile.updateMany({
+          where: { userId, isOnDuty: true },
+          data:  { isOnDuty: false, dutyChangedAt: now },
+        });
+        await tx.providerDutySession.updateMany({
+          where: { providerId: userId, endedAt: null, isDeleted: false },
+          data:  { endedAt: now, endedBy: DutyActor.ADMIN, endedByActorId: actorId },
+        });
+      }
+    });
+
+    // After the commit, so re-offering can't pick this provider again.
+    if (role === Role.PROVIDER) await ComplaintService.withdrawPendingOffers(userId, 'provider account deleted');
   }
 
   // ─── Customer management (admin) ───────────────────────────────────────────

@@ -1,5 +1,5 @@
 import { Response, NextFunction } from 'express';
-import { AddressArchiveReason, DeviceType } from '@prisma/client';
+import { AddressArchiveReason, DeviceType, Role } from '@prisma/client';
 import { AuthRequest } from '@/middlewares/auth.middleware';
 import { UserService } from '@/services/user.service';
 import { AddressService } from '@/services/address.service';
@@ -153,6 +153,15 @@ export class UserController {
     }
   }
 
+  static async deleteProvider(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      await UserService.deleteAccount({ userId: req.params.id as string, role: Role.PROVIDER, actorId: req.user!.id });
+      return ApiResponse.success(res, 200, 'Provider deleted successfully', null);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   static async updateSkills(req: AuthRequest, res: Response, next: NextFunction) {
     try {
       const { deviceTypes } = req.body as UpdateSkillsBody;
@@ -257,6 +266,15 @@ export class UserController {
       const body = req.body as UpdateCustomerBody;
       const customer = await UserService.updateCustomer({ customerId: req.params.id as string, ...body });
       return ApiResponse.success(res, 200, 'Customer updated successfully', { customer });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async deleteCustomer(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      await UserService.deleteAccount({ userId: req.params.id as string, role: Role.CUSTOMER, actorId: req.user!.id });
+      return ApiResponse.success(res, 200, 'Customer deleted successfully', null);
     } catch (error) {
       next(error);
     }

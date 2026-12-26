@@ -215,9 +215,24 @@ router.get('/phone-lookup', auth, authorize([Role.ADMIN]), UserController.lookup
  *             type: object
  *     responses:
  *       200: { description: Provider updated successfully }
+ *   delete:
+ *     summary: Soft-delete a provider and release their phone number and email (ADMIN)
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Provider deleted successfully }
+ *       404: { description: Provider not found }
+ *       409: { description: They still have an open ticket or an unpaid payout request }
  */
 router.get('/providers/:id', auth, authorize([Role.ADMIN]), UserController.getProvider);
 router.patch('/providers/:id', auth, authorize([Role.ADMIN]), UserController.updateProvider);
+router.delete('/providers/:id', auth, authorize([Role.ADMIN]), UserController.deleteProvider);
 
 /**
  * @swagger
@@ -404,9 +419,24 @@ router.post('/customers', auth, authorize([Role.ADMIN]), UserController.createCu
  *               imageMimeType: { type: string, example: image/jpeg }
  *     responses:
  *       200: { description: Customer updated successfully }
+ *   delete:
+ *     summary: Soft-delete a customer and release their phone number and email (ADMIN)
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200: { description: Customer deleted successfully }
+ *       404: { description: Customer not found }
+ *       409: { description: They still have an open ticket or an unpaid payout request }
  */
 router.get('/customers/:id', auth, authorize([Role.ADMIN]), UserController.getCustomer);
 router.patch('/customers/:id', auth, authorize([Role.ADMIN]), UserController.updateCustomer);
+router.delete('/customers/:id', auth, authorize([Role.ADMIN]), UserController.deleteCustomer);
 
 /**
  * @swagger

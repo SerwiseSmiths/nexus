@@ -120,3 +120,10 @@ export interface UpdateCustomerBody {
 export interface UpdateCustomerInput extends UpdateCustomerBody {
   customerId: string;
 }
+
+export interface DeleteAccountInput {
+  userId:  string;
+  role:    'CUSTOMER' | 'PROVIDER';
+  /** Admin who deleted it: a User id or "watchtower-admin". */
+  actorId: string;
+}
