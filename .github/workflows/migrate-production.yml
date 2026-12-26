@@ -1,0 +1,39 @@
+name: Migrate production database
+
+# Manual only: Actions tab -> this workflow -> Run workflow, on "production".
+# Take a database backup first.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type "migrate production" to apply pending migrations to live data
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migrate-production
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: github.ref_name == 'production' && inputs.confirm == 'migrate production'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: ${{ secrets.PROD_DIRECT_URL }}
+      DIRECT_URL: ${{ secrets.PROD_DIRECT_URL }}
+      EXPECTED_DB: nexus
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: corepack enable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: yarn
+      - run: yarn install --immutable
+      - run: node .github/scripts/check-db-name.mjs
+      - run: yarn prisma migrate deploy

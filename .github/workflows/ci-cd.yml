@@ -1,0 +1,164 @@
+name: CI/CD
+
+# pre-prod   -> checks -> dev
+# production -> checks -> prod
+# Pull requests into either branch run the checks only.
+# Setup and required secrets: docs/ci-cd.md
+on:
+  push:
+    branches: [pre-prod, production]
+  pull_request:
+    branches: [pre-prod, production]
+
+permissions:
+  contents: read
+
+# One run per branch at a time. A deploy is never cancelled halfway; if several
+# pushes queue up, only the newest waits.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: Lint and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: corepack enable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: yarn
+      - run: yarn install --immutable
+      - run: yarn prisma generate
+      - run: yarn lint
+      - run: yarn build
+
+  test:
+    name: Tests (${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: nexus_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    # Throwaway database and placeholder keys only - never real credentials.
+    env:
+      NODE_ENV: test
+      LOG_LEVEL: error
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/nexus_test?schema=public
+      DIRECT_URL: postgresql://postgres:postgres@localhost:5432/nexus_test?schema=public
+      JWT_SECRET: ci-placeholder-key-ci-placeholder-key-0000
+      HANUOTP_API_KEY: ci
+      CLOUDINARY_CLOUD_NAME: ci
+      CLOUDINARY_API_KEY: ci
+      CLOUDINARY_API_SECRET: ci
+      OLA_MAPS_API_KEY: ci
+      SUPABASE_URL: https://ci.supabase.co
+      SUPABASE_SERVICE_ROLE_KEY: ci
+      RADIX_OTA_DEPLOY_API_KEY: ci-placeholder-key-ci-placeholder-key-0000
+      SERWISE_OTA_DEPLOY_API_KEY: ci-placeholder-key-ci-placeholder-key-0000
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: corepack enable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: yarn
+      - run: yarn install --immutable
+      - run: yarn prisma generate
+      - run: yarn prisma migrate deploy
+      - run: yarn test --shard=${{ matrix.shard }}/2
+
+  # dev: applies pending migrations before the deploy.
+  # prod: never migrates by itself. It stops the deploy if any are pending; run
+  # the "Migrate production database" workflow, then re-run this job.
+  database:
+    name: Database (${{ github.ref_name == 'production' && 'prod check' || 'dev migrate' }})
+    needs: [checks, test]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DATABASE_URL: ${{ secrets[github.ref_name == 'production' && 'PROD_DIRECT_URL' || 'DEV_DIRECT_URL'] }}
+      DIRECT_URL: ${{ secrets[github.ref_name == 'production' && 'PROD_DIRECT_URL' || 'DEV_DIRECT_URL'] }}
+      EXPECTED_DB: ${{ github.ref_name == 'production' && 'nexus' || 'nexus-dev' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: corepack enable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: yarn
+      - run: yarn install --immutable
+      - name: Confirm the target database
+        run: node .github/scripts/check-db-name.mjs
+      - name: Apply migrations (dev)
+        if: github.ref_name == 'pre-prod'
+        run: yarn prisma migrate deploy
+      - name: Check for pending migrations (prod)
+        if: github.ref_name == 'production'
+        run: |
+          if ! yarn prisma migrate status; then
+            echo "::error::Production has pending migrations or could not be reached. Run 'Migrate production database', then re-run this job."
+            exit 1
+          fi
+
+  deploy:
+    name: Deploy (${{ github.ref_name == 'production' && 'prod' || 'dev' }})
+    needs: [database]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ vars[github.ref_name == 'production' && 'VERCEL_PROJECT_ID_PROD' || 'VERCEL_PROJECT_ID_DEV'] }}
+      SITE_URL: ${{ github.ref_name == 'production' && 'https://nexus.serwise.co.in/api/health' || 'https://nexus.dev.serwise.co.in/api/health' }}
+    steps:
+      - name: Check deploy settings
+        run: |
+          for name in VERCEL_TOKEN VERCEL_ORG_ID VERCEL_PROJECT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is not set for this branch - see docs/ci-cd.md"
+              exit 1
+            fi
+          done
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # Vercel's Hobby plan blocks deploys whose git author is not a team
+      # member, so upload the files without git metadata.
+      - run: rm -rf .git
+      # "--prod" means the live domain of the chosen Vercel project; the dev
+      # project's live domain is the dev site.
+      - name: Deploy to Vercel
+        run: |
+          url=$(npx --yes vercel@69.10.0 deploy --prod --yes --token "$VERCEL_TOKEN" \
+            --meta "ciCommit=$GITHUB_SHA" --meta "ciBranch=$GITHUB_REF_NAME")
+          echo "Deployed ${GITHUB_SHA::7} to $SITE_URL ($url)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the live site responds
+        run: |
+          curl --fail --silent --show-error --output /dev/null --max-time 30 \
+            --retry 5 --retry-delay 5 --retry-all-errors \
+            --header "x-app-id: serwise-app" "$SITE_URL"
