@@ -366,6 +366,28 @@ export class RealtimeService {
     ]);
   }
 
+  // The customer paid part of the job from their wallet; the rest is still to
+  // be collected. (Paying all of it goes through emitPaymentReceived.)
+  static async emitWalletPayment(
+    complaint: BroadcastPayload,
+    { amount, remaining }: { amount: number; remaining: number },
+  ): Promise<void> {
+    const payload = { complaint, amount, remaining };
+    await Promise.allSettled([
+      complaint.providerId
+        ? this.deliverToProvider(complaint.providerId as string, 'complaint:wallet_payment', payload)
+        : Promise.resolve(),
+      this.emitToAdmin('complaint:wallet_payment', payload),
+    ]);
+  }
+
+  // The customer's UPI attempt on the provider's QR failed at their bank — no
+  // money was received, so the provider can retry or take cash.
+  static async emitPaymentDeclined(complaint: BroadcastPayload, failedPaymentId: string): Promise<void> {
+    if (!complaint.providerId) return;
+    await this.deliverToProvider(complaint.providerId as string, 'complaint:payment_declined', { complaint, failedPaymentId });
+  }
+
   // The customer paid the provider's UPI QR but the payment couldn't be
   // applied to the job (already settled, amount short, ...). Tells radix to
   // stop waiting on the collection screen instead of collecting again.

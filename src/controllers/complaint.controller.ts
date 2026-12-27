@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { Role } from '@prisma/client';
 import { AuthRequest } from '@/middlewares/auth.middleware';
 import { ComplaintService } from '@/services/complaint.service';
+import { PaymentService } from '@/services/payment.service';
 import { ApiResponse } from '@/utils/apiResponse';
 import { describeZodError } from '@/utils/zodError';
 import {
@@ -15,6 +16,7 @@ import {
   ReopenComplaintSchema,
   CompletePaymentSchema,
   RecordCashPaymentSchema,
+  PayFromWalletSchema,
 } from '@/types/complaint.types';
 
 // Where the provider tapped Accept/Reject — optional, analytics-only (see
@@ -298,6 +300,31 @@ export class ComplaintController {
     try {
       const qr = await ComplaintService.getPaymentQr(req.params.id as string, req.user!.id);
       return ApiResponse.success(res, 200, 'Payment QR ready', { qr });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getPaymentStatus(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const payment = await PaymentService.getComplaintPaymentStatus(req.params.id as string, req.user!);
+      return ApiResponse.success(res, 200, 'Payment status fetched', { payment });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async payFromWallet(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const parsed = PayFromWalletSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return ApiResponse.error(res, 400, describeZodError(parsed.error), parsed.error.issues);
+
+      const payment = await ComplaintService.payFromWallet({
+        complaintId: req.params.id as string,
+        userId:      req.user!.id,
+        ...parsed.data,
+      });
+      return ApiResponse.success(res, 200, 'Paid from wallet', { payment });
     } catch (error) {
       next(error);
     }
