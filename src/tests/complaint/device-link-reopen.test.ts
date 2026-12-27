@@ -1,4 +1,5 @@
 import prisma from '@/services/prisma.service';
+import { flushBackgroundTasks } from '@/utils/background';
 import { Role } from '@prisma/client';
 import { testRequest } from '../apiClient';
 import { getTestApp } from '../testApp';
@@ -21,8 +22,6 @@ jest.mock('@/services/telegram.service', () => ({
     notifyComplaintCreated: jest.fn().mockResolvedValue(undefined),
   },
 }));
-
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('PATCH /api/complaint/:id/device', () => {
   let app: import('express').Express;
@@ -266,7 +265,7 @@ describe('POST /api/complaint/:id/reopen', () => {
     expect(res.status).toBe(201);
     const newComplaintId = res.body.data.complaint.id;
 
-    await wait(300);
+    await flushBackgroundTasks();
 
     const reopened = await prisma.complaint.findUnique({ where: { id: newComplaintId } });
     expect(reopened?.providerId).toBe(eligibleProvider.id);

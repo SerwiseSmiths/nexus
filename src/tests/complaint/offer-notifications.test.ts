@@ -3,6 +3,7 @@ import prisma from '@/services/prisma.service';
 import { Role } from '@prisma/client';
 import { ComplaintService } from '@/services/complaint.service';
 import { getAssignmentSettings } from '@/services/assignment-ranking.service';
+import { flushBackgroundTasks } from '@/utils/background';
 import { testRequest } from '../apiClient';
 import { getTestApp } from '../testApp';
 import { resetComplaintTables } from '../dbHelpers';
@@ -36,8 +37,6 @@ jest.mock('@/services/telegram.service', () => ({
     notifyComplaintUpdated: jest.fn().mockResolvedValue(undefined),
   },
 }));
-
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 type PushArg = { userId: string; dataOnly?: boolean; ttlSeconds?: number; metadata?: Record<string, string> };
 type SilentArg = { userId: string; data: Record<string, string> };
@@ -80,7 +79,7 @@ describe('Job-offer notifications', () => {
       .set('Authorization', `Bearer ${signAccessToken(admin)}`)
       .send({ providerId: provider.id });
     expect(res.status).toBe(200);
-    await wait(50);
+    await flushBackgroundTasks();
     return { customer, provider, admin, complaint };
   };
 
@@ -112,7 +111,7 @@ describe('Job-offer notifications', () => {
         .set('Authorization', `Bearer ${signAccessToken(admin)}`)
         .send({ stage: 'REJECTED', rejectionReason: 'customer cancelled' });
       expect(cancel.status).toBe(200);
-      await wait(50);
+      await flushBackgroundTasks();
 
       expect(closedPushes()).toEqual([
         expect.objectContaining({ userId: provider.id, data: expect.objectContaining({ complaintId: complaint.id, reason: 'cancelled' }) }),
@@ -156,7 +155,7 @@ describe('Job-offer notifications', () => {
     });
 
     const missed = await ComplaintService.expireUnansweredOffers();
-    await wait(50);
+    await flushBackgroundTasks();
 
     expect(missed).toEqual([provider.id]);
     expect(closedPushes()).toEqual([
@@ -173,7 +172,7 @@ describe('Job-offer notifications', () => {
       .patch(`/api/complaint/${complaint.id}/assign`)
       .set('Authorization', `Bearer ${signAccessToken(admin)}`)
       .send({ providerId: second.id });
-    await wait(50);
+    await flushBackgroundTasks();
 
     expect(closedPushes()).toEqual([
       expect.objectContaining({ userId: provider.id, data: expect.objectContaining({ reason: 'reassigned' }) }),
@@ -189,7 +188,7 @@ describe('Job-offer notifications', () => {
       .patch(`/api/complaint/${complaint.id}/assign`)
       .set('Authorization', `Bearer ${signAccessToken(admin)}`)
       .send({ providerId: provider.id, force: true });
-    await wait(50);
+    await flushBackgroundTasks();
 
     expect(closedPushes()).toEqual([
       expect.objectContaining({ userId: provider.id, data: expect.objectContaining({ reason: 'force-assigned' }) }),
@@ -208,7 +207,7 @@ describe('Job-offer notifications', () => {
       .patch(`/api/complaint/${complaint.id}/assign`)
       .set('Authorization', `Bearer ${signAccessToken(admin)}`)
       .send({ providerId: second.id });
-    await wait(50);
+    await flushBackgroundTasks();
 
     expect(closedPushes()).toEqual([]);
   });

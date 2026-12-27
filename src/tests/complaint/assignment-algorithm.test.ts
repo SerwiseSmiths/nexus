@@ -310,7 +310,6 @@ describe('Complaint assignment algorithm', () => {
       // Not re-offered to them; nobody else on duty, so it waits.
       const after = await prisma.complaint.findUnique({ where: { id: complaint.id } });
       expect(after?.providerId).toBeNull();
-      await new Promise((r) => setTimeout(r, 20));
       expect(NotificationService.sendToUser).toHaveBeenCalledWith(
         expect.objectContaining({ userId: sleepy.id, title: 'You are now off duty' }),
       );
