@@ -5,7 +5,7 @@ Where on-duty providers are, and each day's route. radix (Android) sends it, wat
 ## Rules
 
 - Collected **only while on duty**. Nothing is stored for a provider who is off duty, inactive or deleted.
-- Location is optional: refusing it never blocks duty or job offers.
+- Radix needs the location permission and the phone's location switched on before a provider can go on duty (decided 28 December 2026). The server does not enforce this: older app versions and duty switched on by an admin still work, and the map shows "Location off".
 - Duty, job offers and payments must never depend on MongoDB. If it is missing or down, location endpoints return 503 and the phone keeps its points for later.
 - Deleted 30 days after capture, and when the account is deleted. The privacy policy and Play Store answers promise this: change them together.
 
