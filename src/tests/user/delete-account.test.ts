@@ -36,7 +36,7 @@ describe('Deleting an account (admin)', () => {
     await prisma.$disconnect();
   });
 
-  it('hides the customer, ends their sessions, keeps history and frees the phone and email', async () => {
+  it('erases the customer, ends their sessions, keeps history and frees the phone and email', async () => {
     const customer = await createCustomer();
     const address = await createLocatedAddressFor(customer.id, {});
     const past = await createComplaintFor(customer.id, address.id, { stage: 'COMPLETED' });
@@ -46,7 +46,9 @@ describe('Deleting an account (admin)', () => {
     expect((await remove('customers', customer.id)).status).toBe(200);
 
     const user = await prisma.user.findUniqueOrThrow({ where: { id: customer.id }, include: { wallet: true } });
-    expect(user).toMatchObject({ isDeleted: true, isActive: false, email: null });
+    expect(user).toMatchObject({
+      isDeleted: true, isActive: false, email: null, avatar: null, firstName: 'Deleted', lastName: 'customer', phoneNo: `deleted_${customer.id}`,
+    });
     expect(user.wallet).not.toBeNull();
     expect(await prisma.complaint.count({ where: { id: past.id, isDeleted: false } })).toBe(1);
     expect(await prisma.refreshToken.count()).toBe(0);
@@ -59,6 +61,98 @@ describe('Deleting an account (admin)', () => {
       .send({ firstName: 'Asha', lastName: 'Patel', phoneNo: PHONE, email: 'asha@example.com' });
     expect(again.status).toBe(201);
     expect(again.body.data.customer.id).not.toBe(customer.id);
+  });
+
+  // Looks through every column of every table, so personal data stored
+  // somewhere new fails here until AccountErasureService removes it.
+  const tablesContaining = async (texts: string[]): Promise<string[]> => {
+    const tables = await prisma.$queryRaw<{ name: string }[]>`
+      SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`;
+    const found: string[] = [];
+    for (const { name } of tables) {
+      for (const text of texts) {
+        const [{ n }] = await prisma.$queryRawUnsafe<{ n: number }[]>(
+          `SELECT count(*)::int AS n FROM "${name}" t WHERE t::text ILIKE $1`, `%${text}%`,
+        );
+        if (n > 0) found.push(`${name}: ${text}`);
+      }
+    }
+    return found;
+  };
+
+  it('leaves no personal data of a customer in any table, and keeps the job and payment', async () => {
+    const provider = await createProviderWithSkills(['fridge']);
+    const customer = await prisma.user.create({
+      data: {
+        phoneNo: PHONE, role: Role.CUSTOMER, firstName: 'Zzfirst', lastName: 'Zzlast', email: 'zz@example.com', avatar: 'https://img/zzavatar.jpg',
+        wallet: { create: { walletType: WalletType.CUSTOMER, balance: 50 } },
+      },
+    });
+    const address = await createLocatedAddressFor(customer.id, {});
+    const old = await createLocatedAddressFor(customer.id, {});
+    await prisma.address.updateMany({
+      where: { userId: customer.id },
+      data:  { title: 'zztitle', houseNo: 'zzhouse', societyName: 'zzsociety', addressLineOne: 'zzline', area: 'zzarea', directionNote: 'zzdirection' },
+    });
+    await prisma.addressTransfer.create({
+      data: { userId: customer.id, fromAddressId: old.id, toAddressId: address.id, deviceIds: [], actorId: customer.id, actorRole: Role.CUSTOMER, note: 'zzmoved' },
+    });
+    const job = await createComplaintFor(customer.id, address.id, { stage: 'COMPLETED', providerId: provider.id });
+    await prisma.complaint.update({ where: { id: job.id }, data: { notes: 'zznotes', addressSnapshot: { houseNo: 'zzhouse', societyName: 'zzsociety' } } });
+    await prisma.notification.create({ data: { userId: customer.id, title: 'Hi Zzfirst', body: 'b' } });
+    await prisma.notification.create({
+      data: { userId: provider.id, complaintId: job.id, title: 'New job', body: 'b', metadata: { address: 'zzhouse, zzsociety' } },
+    });
+    await prisma.otp.create({ data: { phoneNo: PHONE, otp: '123456', expiresAt: new Date() } });
+    await prisma.paymentSession.create({
+      data: { userId: customer.id, phone: PHONE, purpose: 'complaint_payment', expectedAmountPaise: 100, meta: { addressId: address.id, notes: 'zzpaynote' }, expiresAt: new Date() },
+    });
+    const order = await prisma.paymentOrder.create({
+      data: { userId: customer.id, razorpayOrderId: 'order_1', amount: 100, purpose: 'complaint_payment', meta: { addressId: address.id, notes: 'zzpaynote' } },
+    });
+    const markers = [PHONE, 'zz'];
+    expect((await tablesContaining(markers)).length).toBeGreaterThan(8);
+
+    expect((await remove('customers', customer.id)).status).toBe(200);
+    await flushBackgroundTasks();
+
+    expect(await tablesContaining(markers)).toEqual([]);
+    expect(await prisma.complaint.count({ where: { id: job.id, isDeleted: false, stage: 'COMPLETED' } })).toBe(1);
+    expect(await prisma.paymentOrder.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ amount: 100, meta: { addressId: address.id } });
+    // Someone else's data is untouched.
+    expect(await prisma.user.findUniqueOrThrow({ where: { id: provider.id } })).toMatchObject({ isDeleted: false, phoneNo: provider.phoneNo });
+
+    const shown = await testRequest(app).get(`/api/complaint/${job.id}`).set('Authorization', `Bearer ${tokenFor(Role.ADMIN)}`);
+    expect(shown.status).toBe(200);
+    expect(JSON.stringify(shown.body)).not.toMatch(/zz/i);
+  });
+
+  it('leaves no personal data of a provider in any table, and keeps the payout', async () => {
+    const provider = await createProviderWithSkills(['fridge']);
+    await prisma.user.update({
+      where: { id: provider.id },
+      data:  { phoneNo: PHONE, firstName: 'Zzfirst', lastName: 'Zzlast', email: 'zz@example.com', avatar: 'https://img/zzavatar.jpg' },
+    });
+    const home = await createLocatedAddressFor(provider.id, {});
+    await prisma.address.update({ where: { id: home.id }, data: { houseNo: 'zzhouse', societyName: 'zzsociety' } });
+    await prisma.providerProfile.update({
+      where: { userId: provider.id },
+      data:  {
+        adminNotes: 'zzadmin', currentAddressId: home.id,
+        bankAccount: { create: { bankName: 'zzbank', accountNumber: 'zz123', ifscCode: 'zzifsc', accountHolderName: 'Zzfirst Zzlast' } },
+      },
+    });
+    await prisma.providerSignupRequest.create({ data: { firstName: 'Zzfirst', lastName: 'Zzlast', phoneNo: PHONE, city: 'zzcity' } });
+    const wallet = await prisma.wallet.create({ data: { userId: provider.id, walletType: WalletType.PROVIDER } });
+    const payout = await prisma.payoutRequest.create({
+      data: { userId: provider.id, walletId: wallet.id, amount: 100, status: 'PAID', bankAccountRef: { accountNumber: 'zz123' } },
+    });
+
+    expect((await remove('providers', provider.id)).status).toBe(200);
+    await flushBackgroundTasks();
+
+    expect(await tablesContaining([PHONE, 'zz'])).toEqual([]);
+    expect(await prisma.payoutRequest.count({ where: { id: payout.id } })).toBe(1);
   });
 
   it('refuses a customer with an open ticket, changing nothing', async () => {

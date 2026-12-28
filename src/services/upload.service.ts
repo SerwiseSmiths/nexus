@@ -1,7 +1,20 @@
 import { cloudinary } from '@/configs/cloudinary.config';
+import { config } from '@/configs';
 import { ApiError } from '@/utils/apiResponse';
 
 export class UploadService {
+  // Account deletion. Production only: photo names are built from the user id,
+  // so in a dev database copied from production this would delete a real
+  // person's photo.
+  static async deleteUserPhotos(userId: string): Promise<void> {
+    if (config.env !== 'production') return;
+    for (const publicId of [`serwise/avatars/user_${userId}`, `serwise/providers/provider_${userId}`]) {
+      // `invalidate` also clears the copies on the image servers. A photo that
+      // never existed answers "not found", which is fine.
+      await cloudinary.uploader.destroy(publicId, { invalidate: true });
+    }
+  }
+
   static async uploadAvatar(base64: string, mimeType: string, userId: string): Promise<string> {
     const dataUri = `data:${mimeType};base64,${base64}`;
 

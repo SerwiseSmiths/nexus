@@ -1,13 +1,12 @@
 import { ComplaintStage, DeviceType, DutyActor, PayoutRequestStatus, Prisma, Role, SubscriptionStatus, WalletType } from '@prisma/client';
 import prisma from '@/services/prisma.service';
+import { AccountErasureService } from '@/services/account-erasure.service';
 import { UploadService } from '@/services/upload.service';
 import { AddressService } from '@/services/address.service';
 import { BankService } from '@/services/bank.service';
 import { ComplaintService } from '@/services/complaint.service';
 import { DeviceTypeGroupService } from '@/services/device-type-group.service';
 import { ProviderSignupService } from '@/services/provider-signup.service';
-import { ProviderLocationService } from '@/services/provider-location.service';
-import { runInBackground } from '@/utils/background';
 import { ApiError } from '@/utils/apiResponse';
 import { generateUniqueReferralCode } from '@/utils/referralCode';
 import { toRupees } from '@/utils/money';
@@ -744,10 +743,9 @@ export class UserService {
     ];
   }
 
-  // Soft delete: tickets, addresses and the wallet ledger stay. phoneNo and
-  // email are unique across deleted rows too, and customer sign-in looks the
-  // account up by phone alone, so both are released here — signing in with the
-  // number again starts a new account instead of reopening this one.
+  // Erases the person, permanently, and keeps their jobs and payment records
+  // without personal details (see AccountErasureService). The phone and email
+  // are released, so signing in with the number again starts a new account.
   static async deleteAccount({ userId, role, actorId }: DeleteAccountInput): Promise<void> {
     await prisma.$transaction(async (tx) => {
       const user = await tx.user.findFirst({
@@ -763,17 +761,11 @@ export class UserService {
 
       const { count } = await tx.user.updateMany({
         where: { id: userId, role, isDeleted: false },
-        data:  {
-          isDeleted: true,
-          isActive:  false,
-          phoneNo:   `deleted_${user.phoneNo}_${userId}`,
-          email:     null,
-        },
+        data:  { isDeleted: true, isActive: false },
       });
       if (count === 0) throw new ApiError(409, 'This account was just changed — refresh and try again');
 
-      await tx.refreshToken.deleteMany({ where: { userId } });
-      await tx.deviceToken.deleteMany({ where: { userId } });
+      await AccountErasureService.eraseInTransaction(tx, { userId, phoneNo: user.phoneNo, role });
 
       if (role === Role.PROVIDER) {
         const now = new Date();
@@ -786,14 +778,12 @@ export class UserService {
           data:  { endedAt: now, endedBy: DutyActor.ADMIN, endedByActorId: actorId },
         });
       }
-    });
+    }, { timeout: 30_000 });
 
+    AccountErasureService.eraseExternal(userId, role);
     // After the commit, so re-offering can't pick this provider again.
     if (role === Role.PROVIDER) {
       await ComplaintService.withdrawPendingOffers(userId, 'provider account deleted');
-      // Separate database, so not part of the transaction. If this fails, the
-      // 30-day expiry still removes everything.
-      runInBackground('ProviderLocation', () => ProviderLocationService.deleteForProvider(userId));
     }
   }
 
