@@ -5,6 +5,7 @@ import { SubscriptionController } from '@/controllers/subscription.controller';
 import { WalletController } from '@/controllers/wallet.controller';
 import { HomeController } from '@/controllers/home.controller';
 import { ProviderDutyController } from '@/controllers/provider-duty.controller';
+import { ProviderLocationController } from '@/controllers/provider-location.controller';
 import { auth } from '@/middlewares/auth.middleware';
 import { authorize } from '@/middlewares/authorize.middleware';
 import { Role } from '@prisma/client';
@@ -197,6 +198,52 @@ router.patch('/duty', auth, authorize([Role.PROVIDER]), ProviderDutyController.s
  *         description: Validation error
  */
 router.post('/heartbeat', auth, authorize([Role.PROVIDER]), ProviderDutyController.heartbeat);
+
+// ─── Location sharing while on duty (provider) ───────────────────────────────
+
+/**
+ * @swagger
+ * /me/location/session:
+ *   post:
+ *     summary: Get a location-only upload token (provider, on duty)
+ *     description: >
+ *       The token can only be used for POST /provider-location/points. Radix's
+ *       native service uses it, since the app's session may not be available
+ *       while the app is minimised. Valid for 7 days, but uploads are refused
+ *       as soon as the provider is off duty.
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200: { description: 'data: { token, intervalSeconds }' }
+ *       409: { description: Provider is off duty }
+ *       503: { description: Location storage is not configured }
+ */
+router.post('/location/session', auth, authorize([Role.PROVIDER]), ProviderLocationController.createSession);
+
+/**
+ * @swagger
+ * /me/location/status:
+ *   post:
+ *     summary: Report why location is not being shared (provider)
+ *     tags: [Me]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [status]
+ *             properties:
+ *               status: { type: string, enum: [PERMISSION_DENIED, GPS_OFF] }
+ *     responses:
+ *       200: { description: Status recorded }
+ *       400: { description: Validation error }
+ *       503: { description: Location storage unavailable }
+ */
+router.post('/location/status', auth, authorize([Role.PROVIDER]), ProviderLocationController.reportStatus);
 
 /**
  * @swagger

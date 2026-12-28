@@ -23,6 +23,7 @@ import whatsappRoutes from './whatsapp.route';
 import providerSignupRoutes from './provider-signup.route';
 import jobsRoutes from './jobs.route';
 import staticOtpRoutes from './static-otp.route';
+import providerLocationRoutes from './provider-location.route';
 import { RealtimeService } from '@/services/realtime.service';
 import { getSupabaseConfig } from '@/configs/supabase.config';
 
@@ -51,6 +52,7 @@ router.use('/cache', cacheRoutes);
 router.use('/whatsapp', whatsappRoutes);
 router.use('/provider-signup', providerSignupRoutes);  // POST is public (website "Join Serwise")
 router.use('/static-otps', staticOtpRoutes);  // ADMIN — fixed login codes, managed in watchtower
+router.use('/provider-location', providerLocationRoutes);  // session-less (location token), native radix service
 router.use('/jobs', jobsRoutes);  // scheduler-only, CRON_SECRET bearer (assignment sweep)
 
 // ─── Dev-only: test Supabase broadcast ───────────────────────────────────────

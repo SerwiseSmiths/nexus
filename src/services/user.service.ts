@@ -6,6 +6,8 @@ import { BankService } from '@/services/bank.service';
 import { ComplaintService } from '@/services/complaint.service';
 import { DeviceTypeGroupService } from '@/services/device-type-group.service';
 import { ProviderSignupService } from '@/services/provider-signup.service';
+import { ProviderLocationService } from '@/services/provider-location.service';
+import { runInBackground } from '@/utils/background';
 import { ApiError } from '@/utils/apiResponse';
 import { generateUniqueReferralCode } from '@/utils/referralCode';
 import { toRupees } from '@/utils/money';
@@ -787,7 +789,12 @@ export class UserService {
     });
 
     // After the commit, so re-offering can't pick this provider again.
-    if (role === Role.PROVIDER) await ComplaintService.withdrawPendingOffers(userId, 'provider account deleted');
+    if (role === Role.PROVIDER) {
+      await ComplaintService.withdrawPendingOffers(userId, 'provider account deleted');
+      // Separate database, so not part of the transaction. If this fails, the
+      // 30-day expiry still removes everything.
+      runInBackground('ProviderLocation', () => ProviderLocationService.deleteForProvider(userId));
+    }
   }
 
   // ─── Customer management (admin) ───────────────────────────────────────────

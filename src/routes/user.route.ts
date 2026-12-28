@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { Role } from '@prisma/client';
 import { UserController } from '@/controllers/user.controller';
 import { ProviderDutyController } from '@/controllers/provider-duty.controller';
+import { ProviderLocationController } from '@/controllers/provider-location.controller';
 import { auth } from '@/middlewares/auth.middleware';
 import { authorize } from '@/middlewares/authorize.middleware';
 
@@ -180,6 +181,42 @@ router.post('/providers', auth, authorize([Role.ADMIN]), UserController.createPr
  *       400: { description: Invalid phone number }
  */
 router.get('/phone-lookup', auth, authorize([Role.ADMIN]), UserController.lookupPhone);
+
+/**
+ * @swagger
+ * /user/providers/locations:
+ *   get:
+ *     summary: Latest location of every on-duty provider (ADMIN)
+ *     description: status is null when the provider has never reported a location.
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200: { description: 'data: { providers, staleAfterSeconds }' }
+ *       503: { description: Location storage unavailable }
+ */
+// Registered before /providers/:id so "locations" is not read as an id.
+router.get('/providers/locations', auth, authorize([Role.ADMIN]), ProviderLocationController.listOnDuty);
+
+/**
+ * @swagger
+ * /user/providers/{id}/route:
+ *   get:
+ *     summary: A provider's route on one IST day (ADMIN)
+ *     description: Kept for 30 days.
+ *     tags: [User]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - { in: path, name: id, required: true, schema: { type: string } }
+ *       - { in: query, name: date, schema: { type: string, format: date }, description: 'IST day, default today' }
+ *     responses:
+ *       200: { description: 'data: { date, points }' }
+ *       400: { description: Invalid date }
+ *       404: { description: Provider not found }
+ *       503: { description: Location storage unavailable }
+ */
+router.get('/providers/:id/route', auth, authorize([Role.ADMIN]), ProviderLocationController.getRoute);
 
 /**
  * @swagger

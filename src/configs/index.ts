@@ -79,6 +79,10 @@ const envSchema = z.object({
   // Vercel Cron sends `Authorization: Bearer <CRON_SECRET>`). Unset disables
   // that endpoint.
   CRON_SECRET: z.string().optional(),
+  // Provider locations (docs/provider-location.md). Unset = location tracking
+  // is off: its endpoints answer 503 and nothing else is affected.
+  MONGODB_URI: z.string().optional(),
+  MONGODB_DB_NAME: z.string().default('serwise_location'),
 });
 
 export type Config = z.infer<typeof envSchema>;
@@ -179,6 +183,10 @@ export const initializeConfig = async () => {
       onlineWindowSeconds:       parsed.ASSIGNMENT_ONLINE_WINDOW_SECONDS,
     },
     cronSecret: parsed.CRON_SECRET,
+    mongo: {
+      uri:    parsed.MONGODB_URI,
+      dbName: parsed.MONGODB_DB_NAME,
+    },
   });
 
   return config;
