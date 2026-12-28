@@ -70,6 +70,8 @@ Mounted at `/api/complaint` (singular — not `/complaints`). All in `src/routes
 | `PATCH /:id/complete-payment` | `auth`, `[PROVIDER]` | `completePayment` |
 | `POST /:id/payment-qr` | `auth`, `[PROVIDER]` | `getPaymentQr` (§7.2) |
 | `POST /:id/record-cash` | `auth`, `[ADMIN]` | `recordCashPayment` (§7.3) |
+| `GET /:id/payment-status` | `auth`, `[CUSTOMER, PROVIDER]` | `getPaymentStatus` (§7.5) |
+| `POST /:id/pay-wallet` | `auth`, `[CUSTOMER]` | `payFromWallet` (§7.5) |
 | `POST /:id/qr/generate` | `auth`, `[CUSTOMER]` | `generateEntryQr` |
 | `POST /:id/qr/validate` | `auth`, `[PROVIDER]` | `validateEntryQr` |
 | `POST /:id/qr/request-scan` | `auth`, `[PROVIDER]` | `requestEntranceScan` |
@@ -251,6 +253,18 @@ Radix's PaymentCollectionScreen used to show a JSON "wallet payment" QR that not
 
 ---
 
+### 7.5 Customer pays from their Serwise wallet, in full or in part (added 2026-12-27)
+The provider picks **Pay via Wallet** in radix, which shows a QR of `https://[dev.]serwise.co.in/app/pay/<complaintId>`. The customer scans it (in-app scanner or phone camera), the serwise app opens, and they choose how much to pay. The QR carries only the complaint id: paying needs the customer's own login.
+
+- `POST /:id/pay-wallet` `{ amount, idempotencyKey }`: owner only, `PAYMENT` stage, max 2 decimals, up to min(wallet balance, remaining). `Complaint.walletPaidAmount` holds the running total and `WALLET_PAYMENT_RECEIVED` is logged. When nothing remains it settles the job. Repeating the same key returns the first result and never charges twice.
+- Everything else works on the **remaining** amount (quote total − `walletPaidAmount`): the UPI QR, `complete-payment`, `record-cash`. The last two accept an optional `amount` (what the caller was shown) and return 409 if it no longer matches. A provider taking cash is debited only the cash they actually hold.
+- A wallet payment closes any open UPI QR for the old amount. It is refused (409) while a UPI payment on that QR is processing.
+- Cancelling the job (`PATCH /:id/stage` → `REJECTED`) returns the wallet part to the customer (ledger source `REFUND`). Deleting a part-paid job returns 409: cancel it first.
+- `GET /:id/payment-status` is what both apps poll. `state`: `WAITING`, `PROCESSING` (UPI payment made, not confirmed), `DECLINED` (last UPI attempt failed, `failedPaymentId`), `UNAPPLIED` (money captured but not applied to the job: nobody should collect again), `PAID`, `CLOSED` (cancelled), `NOT_DUE`. While a QR is open it asks Razorpay for that QR's payments, so a missed webhook is picked up here. Providers get only `walletAvailable`, never the balance.
+- Realtime to the provider: `complaint:wallet_payment` `{ complaint, amount, remaining }`, `complaint:payment_declined` `{ complaint, failedPaymentId }`.
+
+**Deploy order:** apply migration `20261227120000_complaint_wallet_payment`, deploy nexus, then release the apps. Subscribe the Razorpay webhook to `payment.failed` as well (without it, a failed UPI attempt is found by polling only).
+
 ## 8. Entry QR (10-minute physical entry token)
 
 `generateEntryQr` (customer, `ENTRANCE`/`QR_VALIDATED` only) — `randomUUID()` token, 10-min expiry (`QR_EXPIRY_MINUTES`, `service.ts:95`). `validateEntryQr` (assigned provider, `ENTRANCE` only) — exact token match + not expired, success clears the token and advances to `QR_VALIDATED`. `requestEntranceScan` (assigned provider) — regenerates the token if missing/expired, notifies the customer to show it; a no-op nudge otherwise.
@@ -380,6 +394,11 @@ src/tests/dbHelpers.ts                  — resetAllTestTables, extended for Quo
 ---
 
 ## 14. Change Log
+
+- **2026-12-27** — Customers can pay a finished job from their Serwise wallet, in full or in part (§7.5):
+  - New `GET /:id/payment-status`, `POST /:id/pay-wallet`, column `Complaint.walletPaidAmount`, log event `WALLET_PAYMENT_RECEIVED`, events `complaint:wallet_payment` and `complaint:payment_declined`. Manual migration.
+  - UPI QR, cash and admin-recorded cash all collect what remains, not the full quote. Cancelling refunds the wallet part.
+  - Tests: `e2e/tests/api/complaint-wallet-payment.spec.ts`.
 
 - **2026-12-20** — Job-offer notification lifecycle fixes (§5.4; radix needs a new **native** build for the Android parts, JS parts can go by OTA):
   - The offer push carries `offerExpiresAt` (epoch ms) and an FCM TTL equal to the time left (`ttlSeconds` → `android.ttl` / `apns-expiration`); before, FCM could hold it up to 4 weeks and a dozing phone rang for a dead offer. Data-only pushes now also carry an `apns` alert, so iOS shows offers at all (before: a silent content-available push).

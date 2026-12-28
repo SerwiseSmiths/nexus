@@ -565,6 +565,11 @@ model Complaint {
   // Reopen chain — parentId links to the original closed complaint
   parentId String?
 
+  // Part of the quote already paid from the customer's Serwise wallet while in
+  // PAYMENT. UPI / cash collect quote.totalAmount minus this. Equals the total
+  // once fully wallet-paid; back to 0 if the job is cancelled and refunded.
+  walletPaidAmount Decimal @default(0) @db.Decimal(12, 2)
+
   // Subscription — if this complaint is covered under a subscription visit
   subscriptionId String?
 
@@ -709,6 +714,7 @@ enum ComplaintLogEvent {
   ASSIGNMENT_OFFER_WITHDRAWN
   ASSIGNMENT_WAITING
   ASSIGNMENT_ROUND_STARTED
+  WALLET_PAYMENT_RECEIVED
 }
 
 model ComplaintMedia {

@@ -4,6 +4,7 @@ import jsQR from 'jsqr';
 import { config } from '@/configs';
 import { ApiError } from '@/utils/apiResponse';
 import { logger } from '@/utils/logger';
+import type { RazorpayPaymentEntity } from '@/types/payment.types';
 
 // ---------------------------------------------------------------------------
 // RazorpayQrService
@@ -94,6 +95,21 @@ export class RazorpayQrService {
       return decoded.data;
     } catch (err: unknown) {
       logger.warn('[RazorpayQr] Failed to fetch/decode QR image', { imageUrl, reason: (err as Error)?.message });
+      return null;
+    }
+  }
+
+  // Payments customers have attempted on this QR, newest first. Null when
+  // Razorpay can't be reached — callers fall back to what the DB knows.
+  static async listPayments(qrId: string): Promise<RazorpayPaymentEntity[] | null> {
+    try {
+      const { data } = await axios.get<{ items?: RazorpayPaymentEntity[] }>(
+        `https://api.razorpay.com/v1/payments/qr_codes/${qrId}/payments`,
+        { auth: credentials(), timeout: 4_000 },
+      );
+      return [...(data.items ?? [])].sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0));
+    } catch (err: unknown) {
+      logger.warn('[RazorpayQr] Could not list QR payments', { qrId, reason: razorpayErrorMessage(err, 'unknown') });
       return null;
     }
   }

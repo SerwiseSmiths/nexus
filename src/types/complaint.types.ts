@@ -102,6 +102,20 @@ export const ReopenComplaintSchema = z.object({
 // customer — wallet payments must be confirmed from the serwise app instead.
 export const CompletePaymentSchema = z.object({
   method: z.enum(['CASH'], 'Please choose a payment method: CASH'),
+  // What the provider was told to collect. Refused if it's no longer what's
+  // remaining (the customer paid part from their wallet in the meantime).
+  amount: z.number().positive().optional(),
+});
+
+// Customer pays (part of) a finished job from their Serwise wallet.
+// idempotencyKey: a retry with the same key never charges twice.
+export const PayFromWalletSchema = z.object({
+  amount: z
+    .number({ error: 'Enter an amount' })
+    .positive('Enter an amount greater than ₹0')
+    .max(1_00_000, 'Amount cannot exceed ₹1,00,000')
+    .refine((n) => Math.abs(n * 100 - Math.round(n * 100)) < 1e-6, 'Amount can have at most 2 decimal places'),
+  idempotencyKey: z.string().min(8).max(100),
 });
 
 // Admin records a full-quote cash payment from watchtower. `collectedBy`:
@@ -111,6 +125,7 @@ export const CompletePaymentSchema = z.object({
 export const RecordCashPaymentSchema = z.object({
   collectedBy: z.enum(['COMPANY', 'PROVIDER'], 'collectedBy must be COMPANY or PROVIDER').default('COMPANY'),
   note:        z.string().trim().max(500, 'Note must be 500 characters or fewer').optional(),
+  amount:      z.number().positive().optional(), // as in CompletePaymentSchema
 });
 
 // ---------------------------------------------------------------------------
@@ -129,6 +144,7 @@ export type ValidateQrDto         = z.infer<typeof ValidateQrSchema>;
 export type ReopenComplaintDto    = z.infer<typeof ReopenComplaintSchema>;
 export type CompletePaymentDto    = z.infer<typeof CompletePaymentSchema>;
 export type RecordCashPaymentDto  = z.infer<typeof RecordCashPaymentSchema>;
+export type PayFromWalletDto      = z.infer<typeof PayFromWalletSchema>;
 
 // ---------------------------------------------------------------------------
 // Request body interfaces (what controllers receive from req.body)
@@ -144,6 +160,7 @@ export interface ValidateQrBody      extends ValidateQrDto {}
 export interface ReopenComplaintBody    extends ReopenComplaintDto {}
 export interface CompletePaymentBody   extends CompletePaymentDto {}
 export interface RecordCashPaymentBody extends RecordCashPaymentDto {}
+export interface PayFromWalletBody     extends PayFromWalletDto {}
 
 // ---------------------------------------------------------------------------
 // Service input interfaces (controller → service)
@@ -247,6 +264,20 @@ export interface CompletePaymentInput extends CompletePaymentDto {
   providerId:  string;
 }
 
+export interface PayFromWalletInput extends PayFromWalletDto {
+  complaintId: string;
+  userId:      string;
+}
+
+export interface PayFromWalletResult {
+  paid:          number; // this payment, rupees
+  walletPaid:    number; // everything paid from the wallet so far
+  totalAmount:   number;
+  remaining:     number;
+  walletBalance: number;
+  completed:     boolean;
+}
+
 export interface RecordCashPaymentInput extends RecordCashPaymentDto {
   complaintId: string;
   adminId:     string;
@@ -263,7 +294,7 @@ export interface SettleViaUpiQrInput {
 
 export interface ComplaintPaymentQr {
   qrId:         string;
-  amount:       number;        // rupees — always the quote total
+  amount:       number;        // rupees — what's remaining after any wallet payment
   imageUrl:     string;
   imageContent: string | null; // raw UPI string if Razorpay returned one
   expiresAt:    string;        // ISO

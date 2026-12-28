@@ -9,7 +9,7 @@ import { logger } from '@/utils/logger';
 import { runInBackground } from '@/utils/background';
 import { describeZodError } from '@/utils/zodError';
 import { withSerializableRetry } from '@/utils/serializableRetry';
-import { toPaise, toRupees } from '@/utils/money';
+import { money, toPaise, toRupees } from '@/utils/money';
 import { RealtimeService } from '@/services/realtime.service';
 import { NotificationService } from '@/services/notification.service';
 import { NotificationEventService } from '@/services/notification-event.service';
@@ -42,6 +42,8 @@ import type {
   ReopenComplaintInput,
   CompletePaymentInput,
   RecordCashPaymentInput,
+  PayFromWalletInput,
+  PayFromWalletResult,
   SettleViaUpiQrInput,
   ComplaintPaymentQr,
   RequestedDevice,
@@ -410,7 +412,7 @@ function getQuoteLaborBreakdown(items: unknown): { laborTotal: number; hasExplic
 // How a complaint in PAYMENT got paid — drives which wallets move (see
 // ComplaintService.settlePayment):
 //   CASH       — provider collected cash on-site (provider owes company the non-labour part)
-//   WALLET     — debited from the customer's Serwise wallet (not offered by radix yet)
+//   WALLET     — the customer paid all that was remaining from their Serwise wallet (payFromWallet)
 //   UPI_QR     — customer paid the provider's on-screen Razorpay QR (company holds the money)
 //   ADMIN_CASH — customer paid cash to the company directly, recorded by an admin in watchtower
 type SettlementMethod = 'CASH' | 'WALLET' | 'UPI_QR' | 'ADMIN_CASH';
@@ -861,19 +863,38 @@ export class ComplaintService {
     const oldStage = complaint.stage;
     // Guarded on the stage we just read, so a concurrent transition (e.g. a
     // payment settling) can't be overwritten by this one.
-    const { count } = await prisma.complaint.updateMany({
-      where: { id: complaintId, stage: oldStage, isDeleted: false },
-      data: {
-        stage,
-        ...(stage === ComplaintStage.REJECTED && {
-          rejectionReason: rejectionReason ?? null,
-          rejectedAt:      new Date(),
-          rejectedBy:      updatedById,
-        }),
-      },
+    const walletRefund = await prisma.$transaction(async (tx) => {
+      const { count } = await tx.complaint.updateMany({
+        where: { id: complaintId, stage: oldStage, isDeleted: false },
+        data: {
+          stage,
+          ...(stage === ComplaintStage.REJECTED && {
+            rejectionReason: rejectionReason ?? null,
+            rejectedAt:      new Date(),
+            rejectedBy:      updatedById,
+          }),
+        },
+      });
+      if (count === 0) {
+        throw new ApiError(409, 'This complaint changed in the meantime. Refresh and try again.');
+      }
+      if (stage !== ComplaintStage.REJECTED) return 0;
+
+      // Cancelled after the customer had paid part from their wallet: give it
+      // back with the cancellation. Read here, under the row lock taken above.
+      const { walletPaidAmount } = await tx.complaint.findUniqueOrThrow({
+        where: { id: complaintId }, select: { walletPaidAmount: true },
+      });
+      const refund = toRupees(walletPaidAmount);
+      if (refund > 0) {
+        await WalletService.refundComplaintWalletPayment(complaint.userId, refund, complaintId, tx);
+        await tx.complaint.update({ where: { id: complaintId }, data: { walletPaidAmount: 0 } });
+      }
+      return refund;
     });
-    if (count === 0) {
-      throw new ApiError(409, 'This complaint changed in the meantime. Refresh and try again.');
+    // A cancelled job's UPI QR must not stay payable.
+    if (stage === ComplaintStage.REJECTED && oldStage === ComplaintStage.PAYMENT) {
+      await ComplaintService.closeOutstandingPaymentQrs(complaintId);
     }
     const updated = await prisma.complaint.findUniqueOrThrow({
       where: { id: complaintId },
@@ -887,7 +908,9 @@ export class ComplaintService {
       toStage: stage,
       actorId: updatedById,
       actorRole: requesterRole,
-      ...(stage === ComplaintStage.REJECTED && rejectionReason && { metadata: { rejectionReason } }),
+      ...((rejectionReason || walletRefund > 0) && {
+        metadata: { ...(rejectionReason && { rejectionReason }), ...(walletRefund > 0 && { walletRefund }) },
+      }),
     });
 
     emit(() =>
@@ -2337,7 +2360,7 @@ export class ComplaintService {
     }
   }
 
-  static async completePayment({ complaintId, providerId, method }: CompletePaymentInput) {
+  static async completePayment({ complaintId, providerId, method, amount }: CompletePaymentInput) {
     const complaint = await prisma.complaint.findFirst({
       where: { id: complaintId, providerId, isDeleted: false },
       include: { quote: true },
@@ -2350,8 +2373,9 @@ export class ComplaintService {
     return ComplaintService.settlePayment({
       complaint,
       method,
-      actorId:   providerId,
-      actorRole: Role.PROVIDER,
+      actorId:        providerId,
+      actorRole:      Role.PROVIDER,
+      expectedAmount: amount,
     });
   }
 
@@ -2364,7 +2388,7 @@ export class ComplaintService {
   // provider's own action (labour credit + full-amount offset debit); only the
   // logged actor differs.
 
-  static async recordCashPayment({ complaintId, adminId, collectedBy, note }: RecordCashPaymentInput) {
+  static async recordCashPayment({ complaintId, adminId, collectedBy, note, amount }: RecordCashPaymentInput) {
     const complaint = await prisma.complaint.findFirst({
       where: { id: complaintId, isDeleted: false },
       include: { quote: true },
@@ -2382,15 +2406,143 @@ export class ComplaintService {
       method:             collectedBy === 'PROVIDER' ? 'CASH' : 'ADMIN_CASH',
       actorId:            adminId,
       actorRole:          Role.ADMIN,
+      expectedAmount:     amount,
       customerLedgerMeta: { collectedBy: 'ADMIN', adminId, ...(note && { note }) },
       logMetadata:        { collectedBy, recordedByAdmin: true, ...(note && { note }) },
     });
   }
 
-  // ─── Provider: fixed-amount UPI QR for the quote total ────────────────────
-  // The customer must pay the full amount here — their Serwise wallet balance
-  // can't be applied from radix (wallet payments will go through the serwise
-  // app). Reuses the complaint's still-open QR when it's for the same amount
+  // ─── Customer: pay (part of) a finished job from the Serwise wallet ───────
+  // The provider shows a QR that opens this job in the serwise app; the
+  // customer picks how much of their balance to use. Paying everything that's
+  // remaining closes the job; anything less just lowers what UPI / cash still
+  // has to collect.
+
+  static async payFromWallet(input: PayFromWalletInput): Promise<PayFromWalletResult> {
+    const { complaintId, userId, idempotencyKey } = input;
+    const amount = toRupees(input.amount);
+
+    const load = () => prisma.complaint.findFirst({
+      where:   { id: complaintId, userId, isDeleted: false },
+      include: { quote: true },
+    });
+    const result = async (): Promise<PayFromWalletResult> => {
+      const [row, wallet] = await Promise.all([load(), prisma.wallet.findUnique({ where: { userId } })]);
+      const total      = toRupees(row?.quote?.totalAmount);
+      const walletPaid = toRupees(row?.walletPaidAmount);
+      const completed  = row?.stage === ComplaintStage.COMPLETED;
+      return {
+        paid: amount,
+        walletPaid,
+        totalAmount:   total,
+        remaining:     completed ? 0 : toRupees(money(total).minus(walletPaid)),
+        walletBalance: toRupees(wallet?.balance),
+        completed,
+      };
+    };
+
+    const complaint = await load();
+    if (!complaint) throw new ApiError(404, 'Complaint not found');
+
+    // Before the stage check: the first attempt may have closed the job.
+    if (await WalletService.findComplaintPaymentReplay(userId, complaintId, amount, idempotencyKey)) return result();
+
+    if (complaint.stage === ComplaintStage.COMPLETED) throw new ApiError(409, 'This job has already been paid');
+    if (complaint.stage !== ComplaintStage.PAYMENT) throw new ApiError(400, 'This job is not ready for payment yet');
+    if (!complaint.providerId) throw new ApiError(400, 'Complaint has no assigned provider');
+
+    const remaining = toRupees(money(complaint.quote?.totalAmount ?? 0).minus(complaint.walletPaidAmount));
+    if (amount > remaining) throw new ApiError(400, `Only ₹${remaining} is remaining for this job`);
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    if (wallet && !wallet.isActive) throw new ApiError(403, 'Your wallet is inactive — please contact support');
+    if (!wallet || wallet.balance.lessThan(amount)) throw new ApiError(400, 'Insufficient wallet balance');
+
+    // A UPI payment that has already landed will settle the job — don't also
+    // take wallet money for it.
+    const upiInFlight = await prisma.paymentOrder.findFirst({
+      where: {
+        purpose:   COMPLAINT_QR_PURPOSE,
+        status:    PaymentOrderStatus.PROCESSING,
+        isDeleted: false,
+        meta:      { path: ['complaintId'], equals: complaintId },
+      },
+      select: { id: true },
+    });
+    if (upiInFlight) throw new ApiError(409, 'A UPI payment for this job is being processed. Please wait a moment.');
+
+    // The open UPI QR is for the old remaining amount. Closed before the wallet
+    // is charged, so the customer can't pay both.
+    await ComplaintService.closeOutstandingPaymentQrs(complaintId);
+
+    const ledgerMeta = { method: 'WALLET', idempotencyKey };
+
+    if (amount === remaining) {
+      try {
+        await ComplaintService.settlePayment({
+          complaint,
+          method:             'WALLET',
+          actorId:            userId,
+          actorRole:          Role.CUSTOMER,
+          expectedAmount:     amount,
+          customerLedgerMeta: ledgerMeta,
+        });
+      } catch (err) {
+        // Lost to a simultaneous retry of this same request: that one paid.
+        if (await WalletService.findComplaintPaymentReplay(userId, complaintId, amount, idempotencyKey)) return result();
+        throw err;
+      }
+      return result();
+    }
+
+    const applied = await withSerializableRetry(() => prisma.$transaction(
+      async (tx) => {
+        if (await WalletService.findComplaintPaymentReplay(userId, complaintId, amount, idempotencyKey, tx)) return false;
+
+        const { count } = await tx.complaint.updateMany({
+          where: { id: complaintId, stage: ComplaintStage.PAYMENT, isDeleted: false },
+          data:  { walletPaidAmount: { increment: amount } },
+        });
+        if (count === 0) throw new ApiError(409, 'This job has already been paid');
+
+        const { walletPaidAmount } = await tx.complaint.findUniqueOrThrow({
+          where: { id: complaintId }, select: { walletPaidAmount: true },
+        });
+        // Another wallet payment got in between: this one would now finish or
+        // overpay the job, which isn't what the customer was shown.
+        if (walletPaidAmount.greaterThanOrEqualTo(complaint.quote!.totalAmount)) {
+          throw new ApiError(409, 'The remaining amount changed. Please check it and try again.');
+        }
+        await WalletService.debitCustomerForComplaintPayment(userId, amount, complaintId, tx, ledgerMeta);
+        return true;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    ), 'Complaint wallet payment');
+
+    const paid = await result();
+    if (!applied) return paid;
+
+    await logComplaintEvent({
+      complaintId,
+      event:     'WALLET_PAYMENT_RECEIVED',
+      actorId:   userId,
+      actorRole: Role.CUSTOMER,
+      metadata:  { amount, remaining: paid.remaining },
+    });
+
+    // radix may have asked for a new QR while the payment above was running.
+    await ComplaintService.closeOutstandingPaymentQrs(complaintId, { keepAmountPaise: toPaise(paid.remaining) });
+
+    const updated = await prisma.complaint.findUniqueOrThrow({ where: { id: complaintId }, include: COMPLAINT_INCLUDE });
+    emit(() => RealtimeService.emitWalletPayment(updated as unknown as Record<string, unknown>, {
+      amount, remaining: paid.remaining,
+    }));
+
+    return paid;
+  }
+
+  // ─── Provider: fixed-amount UPI QR for what's remaining ───────────────────
+  // Locked to the quote total minus anything already paid from the customer's
+  // wallet. Reuses the complaint's still-open QR when it's for the same amount
   // and not about to expire, so re-opening the screen doesn't mint new QRs.
 
   static async getPaymentQr(complaintId: string, providerId: string): Promise<ComplaintPaymentQr> {
@@ -2402,10 +2554,11 @@ export class ComplaintService {
     if (complaint.stage !== ComplaintStage.PAYMENT) {
       throw new ApiError(400, 'Complaint is not in PAYMENT stage');
     }
-    const totalAmount = toRupees(complaint.quote?.totalAmount);
-    if (totalAmount <= 0) throw new ApiError(400, 'This complaint has no payable quote');
+    const remaining = money(complaint.quote?.totalAmount ?? 0).minus(complaint.walletPaidAmount);
+    if (remaining.lessThanOrEqualTo(0)) throw new ApiError(400, 'This complaint has no payable quote');
 
-    const amountPaise = toPaise(complaint.quote!.totalAmount);
+    const amountPaise     = toPaise(remaining);
+    const remainingAmount = toRupees(remaining);
 
     const existing = await prisma.paymentOrder.findFirst({
       where: {
@@ -2428,7 +2581,7 @@ export class ComplaintService {
             await prisma.paymentOrder.update({ where: { id: existing.id }, data: { meta } });
           }
         }
-        return ComplaintService.toPaymentQr(existing.razorpayOrderId, totalAmount, meta);
+        return ComplaintService.toPaymentQr(existing.razorpayOrderId, remainingAmount, meta);
       }
     }
 
@@ -2462,7 +2615,7 @@ export class ComplaintService {
     });
 
     logger.info('[Complaint] Payment QR created', { complaintId, qrId: qr.id, amountPaise });
-    return ComplaintService.toPaymentQr(qr.id, totalAmount, meta);
+    return ComplaintService.toPaymentQr(qr.id, remainingAmount, meta);
   }
 
   private static toPaymentQr(qrId: string, amount: number, meta: PaymentQrMeta): ComplaintPaymentQr {
@@ -2479,7 +2632,10 @@ export class ComplaintService {
   // one that was just paid) — called whenever the complaint gets settled, so a
   // customer can't also pay a leftover QR after paying cash. Never throws:
   // closing is a safety net, not part of the settlement itself.
-  private static async closeOutstandingPaymentQrs(complaintId: string, exceptQrId?: string): Promise<void> {
+  private static async closeOutstandingPaymentQrs(
+    complaintId: string,
+    { exceptQrId, keepAmountPaise }: { exceptQrId?: string; keepAmountPaise?: number } = {},
+  ): Promise<void> {
     try {
       const open = await prisma.paymentOrder.findMany({
         where: {
@@ -2488,6 +2644,7 @@ export class ComplaintService {
           isDeleted: false,
           meta:      { path: ['complaintId'], equals: complaintId },
           ...(exceptQrId && { razorpayOrderId: { not: exceptQrId } }),
+          ...(keepAmountPaise !== undefined && { amount: { not: keepAmountPaise } }),
         },
       });
       for (const order of open) {
@@ -2515,8 +2672,11 @@ export class ComplaintService {
     if (complaint.stage !== ComplaintStage.PAYMENT) {
       throw new ApiError(409, `Complaint is ${complaint.stage}, no longer awaiting payment`);
     }
-    const expectedPaise = toPaise(complaint.quote?.totalAmount ?? 0);
-    if (amountPaidPaise < expectedPaise) {
+    // Exact, not "at least": the QR amount is fixed, so more than what's
+    // remaining means the wallet covered part of it at the same moment. That
+    // goes to support to refund instead of silently keeping the extra.
+    const expectedPaise = toPaise(money(complaint.quote?.totalAmount ?? 0).minus(complaint.walletPaidAmount));
+    if (amountPaidPaise !== expectedPaise) {
       throw new ApiError(400, `Paid ₹${amountPaidPaise / 100}, expected ₹${expectedPaise / 100}`);
     }
 
@@ -2527,6 +2687,7 @@ export class ComplaintService {
       actorRole:          null,
       customerLedgerMeta: { razorpayPaymentId, qrId },
       logMetadata:        { razorpayPaymentId, qrId },
+      expectedAmount:     amountPaidPaise / 100,
       exceptQrId:         qrId,
     });
   }
@@ -2541,6 +2702,9 @@ export class ComplaintService {
     customerLedgerMeta?: Record<string, unknown>;
     logMetadata?:        Record<string, unknown>;
     exceptQrId?:         string;
+    // What the payer was shown / actually paid. Checked against what's
+    // remaining inside the transaction; a mismatch refuses the settlement.
+    expectedAmount?:     number;
   }) {
     const { complaint, method, actorId, actorRole } = params;
     const complaintId = complaint.id;
@@ -2557,7 +2721,7 @@ export class ComplaintService {
     // complaint/wallet rows (another settlement, a quote edit) must not turn
     // a paid QR into a FAILED order. A retry that loses the claim below gets
     // the normal "already been paid" 409.
-    const updated = await withSerializableRetry(() => prisma.$transaction(
+    const { updated, collected } = await withSerializableRetry(() => prisma.$transaction(
       async (tx) => {
         // Claim the PAYMENT → COMPLETED transition atomically. The caller's
         // stage check ran outside this transaction, and a job can now be
@@ -2569,22 +2733,36 @@ export class ComplaintService {
         });
         if (claimed.count === 0) throw new ApiError(409, 'This complaint has already been paid');
 
+        // What this payment has to cover: the quote total minus anything the
+        // customer already paid from their wallet. Read after the claim above,
+        // so a wallet payment can't slip in between.
+        const { walletPaidAmount } = await tx.complaint.findUniqueOrThrow({
+          where: { id: complaintId }, select: { walletPaidAmount: true },
+        });
+        const collected = toRupees(money(totalAmount).minus(walletPaidAmount));
+        if (params.expectedAmount !== undefined && toRupees(params.expectedAmount) !== collected) {
+          throw new ApiError(409, `The remaining amount is now ₹${collected}. Please check it and try again.`);
+        }
+
         // For WALLET payments, actually charge the customer before crediting
         // the provider or closing the complaint — previously `method: 'WALLET'`
         // completed the job and paid the provider with no verification the
         // customer had the funds (or any wallet debit at all). Insufficient
         // balance throws and rolls back the whole transaction: complaint stays
         // in PAYMENT, provider isn't credited, customer isn't charged.
-        if (method === 'WALLET' && totalAmount > 0) {
-          await WalletService.debitCustomerForComplaintPayment(complaint.userId, totalAmount, complaintId, tx);
+        if (method === 'WALLET' && collected > 0) {
+          await WalletService.debitCustomerForComplaintPayment(
+            complaint.userId, collected, complaintId, tx, params.customerLedgerMeta,
+          );
+          await tx.complaint.update({ where: { id: complaintId }, data: { walletPaidAmount: totalAmount } });
         }
 
         // Paid outside the wallet (UPI QR / cash at the office) — audit-only
         // entry so the customer's ledger still shows the payment.
-        if ((method === 'UPI_QR' || method === 'ADMIN_CASH') && totalAmount > 0) {
+        if ((method === 'UPI_QR' || method === 'ADMIN_CASH') && collected > 0) {
           await WalletService.recordCustomerComplaintPayment(
             complaint.userId,
-            totalAmount,
+            collected,
             complaintId,
             paymentProvider,
             { method, ...params.customerLedgerMeta },
@@ -2606,21 +2784,21 @@ export class ComplaintService {
         }
 
         // CASH only, and only when the quote actually has a real labour
-        // split (hasExplicitSplit) — the provider collected the *full*
-        // amount directly from the customer on-site (unlike WALLET / UPI_QR /
-        // ADMIN_CASH, where the company already holds 100% of it), so the
-        // full amount is debited back out; net effect is credit(labour) +
-        // debit(total) = -(total - labour), i.e. "provider keeps labour,
-        // owes the rest to the company." A legacy quote with no stored
+        // split (hasExplicitSplit) — the provider collected `collected`
+        // (the total, less any wallet part the company already holds)
+        // directly from the customer on-site (unlike WALLET / UPI_QR /
+        // ADMIN_CASH, where the company holds 100% of it), so exactly that is
+        // debited back out; net effect is credit(labour) - debit(collected),
+        // i.e. "provider keeps labour, owes the rest to the company." A legacy quote with no stored
         // per-item labour (hasExplicitSplit false) never had this split
         // computed at all — it gets no debit, preserving the old
         // full-credit-only behavior exactly rather than reclaiming money
         // nobody ever priced out as non-labour.
-        if (method === 'CASH' && hasExplicitSplit && totalAmount > 0) {
-          await WalletService.debitProviderForCashCollected(providerId, totalAmount, complaintId, tx);
+        if (method === 'CASH' && hasExplicitSplit && collected > 0) {
+          await WalletService.debitProviderForCashCollected(providerId, collected, complaintId, tx);
         }
 
-        return updatedComplaint;
+        return { updated: updatedComplaint, collected };
       },
       // Serializable: prevents a customer from completing two WALLET-paid jobs
       // concurrently and having both balance checks pass against the same
@@ -2638,12 +2816,12 @@ export class ComplaintService {
       toStage: ComplaintStage.COMPLETED,
       actorId,
       actorRole,
-      metadata: { method, totalAmount, laborTotal, ...params.logMetadata } as Prisma.InputJsonValue,
+      metadata: { method, totalAmount, collected, laborTotal, ...params.logMetadata } as Prisma.InputJsonValue,
     });
 
     // Awaited (not emit()) — on Vercel a background promise may never run,
     // and a leftover open QR is a double-payment risk.
-    await ComplaintService.closeOutstandingPaymentQrs(complaintId, params.exceptQrId);
+    await ComplaintService.closeOutstandingPaymentQrs(complaintId, { exceptQrId: params.exceptQrId });
 
     emit(() =>
       RealtimeService.emitStageChanged(
@@ -2694,6 +2872,11 @@ export class ComplaintService {
       complaint.stage !== ComplaintStage.REJECTED
     ) {
       throw new ApiError(400, 'Active complaints can only be deleted by an admin');
+    }
+
+    // Deleting would strand the wallet money — cancelling refunds it.
+    if (complaint.stage === ComplaintStage.PAYMENT && complaint.walletPaidAmount.greaterThan(0)) {
+      throw new ApiError(409, 'The customer has already paid part of this job from their wallet. Cancel it first so they are refunded.');
     }
 
     const deleted = await prisma.complaint.update({

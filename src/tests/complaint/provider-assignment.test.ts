@@ -1,4 +1,5 @@
 import prisma from '@/services/prisma.service';
+import { flushBackgroundTasks } from '@/utils/background';
 import { Role } from '@prisma/client';
 import { testRequest } from '../apiClient';
 import { getTestApp } from '../testApp';
@@ -25,8 +26,6 @@ jest.mock('@/services/telegram.service', () => ({
     notifyComplaintUpdated: jest.fn().mockResolvedValue(undefined),
   },
 }));
-
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('Provider assignment', () => {
   let app: import('express').Express;
@@ -84,7 +83,7 @@ describe('Provider assignment', () => {
         expect(res.body.data.complaint.providerAccepted).toBe(true);
         expect(res.body.data.complaint.assignmentPending).toBe(false);
 
-        await wait(50);
+        await flushBackgroundTasks();
         // notifyProvider=false → no `complaint:assigned` popup event for radix.
         expect(RealtimeService.emitProviderAssigned).toHaveBeenCalledWith(expect.anything(), false);
         const pushes = NotificationService.sendToUser.mock.calls.map(([arg]: [{ dataOnly?: boolean; metadata?: { event?: string } }]) => arg);
@@ -228,8 +227,8 @@ describe('Provider assignment', () => {
       expect(res.status).toBe(200);
       expect(res.body.data.complaint.providerId).toBeNull();
 
-      // autoAssignProvider runs fire-and-forget — give it a moment to complete.
-      await wait(300);
+      // autoAssignProvider runs fire-and-forget — wait for it to finish.
+      await flushBackgroundTasks();
 
       const reassigned = await prisma.complaint.findUnique({ where: { id: complaint.id } });
       expect(reassigned?.providerId).toBe(nextProvider.id);
@@ -247,7 +246,7 @@ describe('Provider assignment', () => {
         .set('Authorization', `Bearer ${token}`);
       expect(res.status).toBe(200);
 
-      await wait(300);
+      await flushBackgroundTasks();
 
       const stillUnassigned = await prisma.complaint.findUnique({ where: { id: complaint.id } });
       expect(stillUnassigned?.providerId).toBeNull();

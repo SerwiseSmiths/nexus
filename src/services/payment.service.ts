@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import axios from 'axios';
-import { PaymentOrderStatus, SubscriptionStatus, WalletLedgerSource, PaymentProvider, NotificationType } from '@prisma/client';
+import { ComplaintStage, PaymentOrderStatus, Role, SubscriptionStatus, WalletLedgerSource, PaymentProvider, NotificationType } from '@prisma/client';
 import { config } from '@/configs';
 import { ApiError } from '@/utils/apiResponse';
 import { logger } from '@/utils/logger';
@@ -15,6 +15,7 @@ import { TelegramService } from '@/services/telegram.service';
 import { RazorpayQrService } from '@/services/razorpay-qr.service';
 import { DeviceTypeGroupService } from '@/services/device-type-group.service';
 import { DEVICE_KEY_TO_TYPE, type DeviceKey } from '@/types/device.types';
+import { money, toRupees } from '@/utils/money';
 import { waitUntil } from '@vercel/functions';
 import {
   ComplaintPaymentMetaSchema,
@@ -22,6 +23,8 @@ import {
   PAYMENT_PURPOSES,
 } from '@/types/payment.types';
 import type {
+  ComplaintPaymentState,
+  ComplaintPaymentStatus,
   CreateRazorpayOrderInput,
   PaymentOrderStatusResult,
   PaymentPurpose,
@@ -278,6 +281,106 @@ export class PaymentService {
     };
   }
 
+  // ─── Where a finished job's payment stands (radix + serwise poll this) ────
+  // For the provider it also asks Razorpay about the open QR: that's how a
+  // failed or still-processing UPI attempt becomes visible, and a payment whose
+  // webhook got lost is applied here (claim-based, so never twice).
+
+  static async getComplaintPaymentStatus(
+    complaintId: string,
+    requester: { id: string; role: Role },
+  ): Promise<ComplaintPaymentStatus> {
+    const isCustomer = requester.role === Role.CUSTOMER;
+    const load = () => prisma.complaint.findFirst({
+      where: {
+        id: complaintId,
+        isDeleted: false,
+        ...(isCustomer && { userId: requester.id }),
+        ...(requester.role === Role.PROVIDER && { providerId: requester.id }),
+      },
+      select: {
+        id: true, title: true, stage: true, userId: true, walletPaidAmount: true,
+        quote: { select: { totalAmount: true } },
+      },
+    });
+
+    let complaint = await load();
+    if (!complaint) throw new ApiError(404, 'Complaint not found');
+
+    let state: ComplaintPaymentState = 'WAITING';
+    let failedPaymentId: string | null = null;
+
+    if (complaint.stage === ComplaintStage.PAYMENT) {
+      ({ state, failedPaymentId } = await PaymentService.openQrState(complaintId, !isCustomer));
+      // Checking the QR may just have settled the job.
+      if (state === 'PROCESSING') complaint = (await load()) ?? complaint;
+    }
+    if (complaint.stage === ComplaintStage.COMPLETED) state = 'PAID';
+    else if (complaint.stage === ComplaintStage.REJECTED) state = 'CLOSED';
+    else if (complaint.stage !== ComplaintStage.PAYMENT) state = 'NOT_DUE';
+
+    const wallet = await prisma.wallet.findUnique({
+      where:  { userId: complaint.userId },
+      select: { balance: true, isActive: true, isDeleted: true },
+    });
+    const usableBalance = wallet?.isActive && !wallet.isDeleted ? toRupees(wallet.balance) : 0;
+    const remaining = state === 'PAID' || state === 'CLOSED'
+      ? 0
+      : toRupees(money(complaint.quote?.totalAmount ?? 0).minus(complaint.walletPaidAmount));
+
+    return {
+      complaintId,
+      title:           complaint.title,
+      state,
+      totalAmount:     toRupees(complaint.quote?.totalAmount),
+      walletPaid:      toRupees(complaint.walletPaidAmount),
+      remaining,
+      walletAvailable: usableBalance > 0 && remaining > 0,
+      ...(isCustomer && { walletBalance: usableBalance }),
+      failedPaymentId: state === 'DECLINED' ? failedPaymentId : null,
+    };
+  }
+
+  private static async openQrState(
+    complaintId: string,
+    askRazorpay: boolean,
+  ): Promise<{ state: ComplaintPaymentState; failedPaymentId: string | null }> {
+    const none = { state: 'WAITING' as const, failedPaymentId: null };
+    const order = await prisma.paymentOrder.findFirst({
+      where: {
+        purpose:   COMPLAINT_QR_PURPOSE,
+        isDeleted: false,
+        meta:      { path: ['complaintId'], equals: complaintId },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!order) return none;
+
+    if (order.status === PaymentOrderStatus.PROCESSING || order.status === PaymentOrderStatus.CAPTURED) {
+      return { state: 'PROCESSING', failedPaymentId: null };
+    }
+    // FAILED with a payment id = money arrived but couldn't be applied. Without
+    // one it's just a QR we closed.
+    if (order.status === PaymentOrderStatus.FAILED) {
+      return order.razorpayPaymentId ? { state: 'UNAPPLIED', failedPaymentId: null } : none;
+    }
+
+    const payments = askRazorpay ? await RazorpayQrService.listPayments(order.razorpayOrderId) : null;
+    const captured = payments?.find((p) => p.status === 'captured');
+    if (captured) {
+      await PaymentService.applyComplaintQrPayment(order.razorpayOrderId, captured);
+      return { state: 'PROCESSING', failedPaymentId: null };
+    }
+    if (payments?.some((p) => p.status === 'authorized' || p.status === 'created')) {
+      return { state: 'PROCESSING', failedPaymentId: null };
+    }
+    const failedPaymentId =
+      payments?.find((p) => p.status === 'failed')?.id
+      ?? (order.meta as { failedPaymentId?: string } | null)?.failedPaymentId
+      ?? null;
+    return failedPaymentId ? { state: 'DECLINED', failedPaymentId } : none;
+  }
+
   // ─── Webhook: verify signature ────────────────────────────────────────────
 
   static verifyWebhookSignature(rawBody: Buffer, signature: string): boolean {
@@ -318,10 +421,54 @@ export class PaymentService {
       return;
     }
 
+    if (event.event === 'payment.failed') {
+      await PaymentService.handleQrPaymentFailed(event);
+      return;
+    }
+
     if (event.event === 'payment.captured') {
       const payment = event.payload.payment?.entity;
       if (payment) await PaymentService.fulfilCapturedPayment(payment);
     }
+  }
+
+  // The customer's UPI attempt on a complaint QR failed at their bank. Nothing
+  // was received and the QR stays payable — just tell radix. A checkout order's
+  // failure (order_id set) is shown by Razorpay's own checkout.
+  private static async handleQrPaymentFailed(event: RazorpayWebhookPayload): Promise<void> {
+    const payment = event.payload.payment?.entity;
+    const notes = payment?.notes && !Array.isArray(payment.notes)
+      ? (payment.notes as Record<string, string>)
+      : null;
+    if (!payment || payment.order_id || notes?.purpose !== COMPLAINT_QR_PURPOSE || !notes.complaintId) return;
+
+    const order = await prisma.paymentOrder.findFirst({
+      where: {
+        purpose:   COMPLAINT_QR_PURPOSE,
+        status:    PaymentOrderStatus.PENDING,
+        isDeleted: false,
+        meta:      { path: ['complaintId'], equals: notes.complaintId },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!order) return;
+
+    await prisma.paymentOrder.updateMany({
+      where: { id: order.id, status: PaymentOrderStatus.PENDING },
+      data:  { meta: { ...(order.meta as object), failedPaymentId: payment.id } },
+    });
+    logger.info('[Webhook] UPI attempt on a complaint QR failed', {
+      complaintId: notes.complaintId, qrId: order.razorpayOrderId, razorpayPaymentId: payment.id,
+    });
+    inBackground('payment_declined emit', async () => {
+      const complaint = await prisma.complaint.findFirst({
+        where:  { id: notes.complaintId },
+        select: { id: true, userId: true, providerId: true, stage: true },
+      });
+      if (complaint) {
+        await RealtimeService.emitPaymentDeclined(complaint as unknown as Record<string, unknown>, payment.id);
+      }
+    });
   }
 
   // An authorized payment is not money received — Razorpay auto-refunds it
@@ -509,9 +656,19 @@ export class PaymentService {
       return;
     }
 
+    await PaymentService.applyComplaintQrPayment(qr.id, payment, qr.notes?.complaintId);
+  }
+
+  // Applies a received payment on a complaint's QR. Called by the webhook and by
+  // getComplaintPaymentStatus; whichever claims the order first applies it.
+  private static async applyComplaintQrPayment(
+    qrId: string,
+    payment: Pick<RazorpayPaymentEntity, 'id' | 'amount'>,
+    notedComplaintId?: string,
+  ): Promise<void> {
     const claimed = await prisma.paymentOrder.updateMany({
       where: {
-        razorpayOrderId: qr.id,
+        razorpayOrderId: qrId,
         purpose:         COMPLAINT_QR_PURPOSE,
         status:          PaymentOrderStatus.PENDING,
         isDeleted:       false,
@@ -519,23 +676,23 @@ export class PaymentService {
       data: { status: PaymentOrderStatus.PROCESSING },
     });
 
-    const order = await prisma.paymentOrder.findFirst({ where: { razorpayOrderId: qr.id, isDeleted: false } });
-    const complaintId = (order?.meta as { complaintId?: string } | null)?.complaintId ?? qr.notes?.complaintId ?? '';
+    const order = await prisma.paymentOrder.findFirst({ where: { razorpayOrderId: qrId, isDeleted: false } });
+    const complaintId = (order?.meta as { complaintId?: string } | null)?.complaintId ?? notedComplaintId ?? '';
 
     if (claimed.count === 0) {
       // Not PENDING: already processed (duplicate delivery — fine), or closed
       // by a cash settlement a moment before the customer paid (needs refund).
       if (order?.status === PaymentOrderStatus.FAILED) {
-        logger.error('[Webhook] Payment received on a closed complaint QR', { qrId: qr.id, complaintId });
+        logger.error('[Webhook] Payment received on a closed complaint QR', { qrId, complaintId });
         inBackground('Closed-QR Telegram alert', () => TelegramService.notifyUnappliedQrPayment({
           complaintId,
-          qrId:              qr.id,
+          qrId,
           razorpayPaymentId: payment.id,
           amountRupees:      payment.amount / 100,
           reason:            'QR was already closed — the complaint was settled another way',
         }));
       } else {
-        logger.info('[Webhook] QR order already claimed or unknown, skipping', { qrId: qr.id });
+        logger.info('[Webhook] QR order already claimed or unknown, skipping', { qrId });
       }
       return;
     }
@@ -543,25 +700,25 @@ export class PaymentService {
     try {
       await ComplaintService.settleViaUpiQr({
         complaintId,
-        qrId:              qr.id,
+        qrId,
         razorpayPaymentId: payment.id,
         amountPaidPaise:   payment.amount,
       });
       await prisma.paymentOrder.update({
-        where: { razorpayOrderId: qr.id },
+        where: { razorpayOrderId: qrId },
         data:  { status: PaymentOrderStatus.CAPTURED, razorpayPaymentId: payment.id },
       });
-      logger.info('[Webhook] Complaint settled via UPI QR', { complaintId, qrId: qr.id, razorpayPaymentId: payment.id });
+      logger.info('[Webhook] Complaint settled via UPI QR', { complaintId, qrId, razorpayPaymentId: payment.id });
     } catch (err) {
       await prisma.paymentOrder.update({
-        where: { razorpayOrderId: qr.id },
+        where: { razorpayOrderId: qrId },
         data:  { status: PaymentOrderStatus.FAILED, razorpayPaymentId: payment.id },
       });
       const reason = err instanceof Error ? err.message : 'Unknown error';
-      logger.error('[Webhook] Failed to settle complaint via UPI QR', { error: err, complaintId, qrId: qr.id });
+      logger.error('[Webhook] Failed to settle complaint via UPI QR', { error: err, complaintId, qrId });
       inBackground('Unapplied-QR Telegram alert', () => TelegramService.notifyUnappliedQrPayment({
         complaintId,
-        qrId:              qr.id,
+        qrId,
         razorpayPaymentId: payment.id,
         amountRupees:      payment.amount / 100,
         reason,

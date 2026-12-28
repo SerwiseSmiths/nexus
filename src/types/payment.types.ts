@@ -87,6 +87,36 @@ export type RazorpayPaymentEntity = {
   currency: string;
   status:   string;
   contact:  string | null;
+  // A payment made on a QR carries the QR's own notes ([] when there are none).
+  notes?:      Record<string, string> | unknown[] | null;
+  created_at?: number;     // unix seconds
+};
+
+// ─── Collecting a finished job's payment (radix + serwise) ────────────────────
+
+// WAITING    — nothing paid yet for what's remaining
+// PROCESSING — a UPI payment has started / arrived and is being applied
+// DECLINED   — the customer's last UPI attempt failed; no money was received
+// UNAPPLIED  — UPI money arrived but couldn't be applied; support is alerted,
+//              so cash must not be collected on top of it
+// PAID       — the job is fully paid and closed
+// CLOSED     — the job was cancelled
+// NOT_DUE    — the work isn't finished yet
+export type ComplaintPaymentState =
+  | 'WAITING' | 'PROCESSING' | 'DECLINED' | 'UNAPPLIED' | 'PAID' | 'CLOSED' | 'NOT_DUE';
+
+export type ComplaintPaymentStatus = {
+  complaintId:     string;
+  title:           string;
+  state:           ComplaintPaymentState;
+  totalAmount:     number; // rupees
+  walletPaid:      number;
+  remaining:       number;
+  // Whether the customer has any wallet money to put towards the job. The
+  // provider only ever sees this flag, never the balance.
+  walletAvailable: boolean;
+  walletBalance?:  number; // customer only
+  failedPaymentId: string | null; // set for DECLINED, so a client shows each failure once
 };
 
 export type RazorpayQrCodeEntity = {

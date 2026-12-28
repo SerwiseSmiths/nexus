@@ -517,7 +517,8 @@ router.patch(
  *             properties:
  *               method:
  *                 type: string
- *                 enum: [CASH, WALLET]
+ *                 enum: [CASH]
+ *               amount: { type: number, description: "What the provider was shown; 409 if it's no longer the remaining amount" }
  *     responses:
  *       200: { description: Payment completed, complaint closed }
  *       400: { description: Complaint not in PAYMENT stage }
@@ -534,11 +535,10 @@ router.patch(
  * @swagger
  * /complaint/{id}/payment-qr:
  *   post:
- *     summary: Get a fixed-amount UPI QR for the quote total (PROVIDER)
+ *     summary: Get a fixed-amount UPI QR for what's remaining (PROVIDER)
  *     description: >
- *       Returns a single-use Razorpay UPI QR locked to the complaint's quote
- *       total — the customer pays the full amount from any UPI app (wallet
- *       balance can't be applied here). Reuses the complaint's open QR if it
+ *       Returns a single-use Razorpay UPI QR locked to the quote total minus
+ *       anything already paid from the customer's wallet. Reuses the complaint's open QR if it
  *       has more than 5 minutes left, otherwise creates a new one (60-min
  *       expiry). When paid, Razorpay's `qr_code.credited` webhook closes the
  *       complaint and emits `complaint:payment_received` to the provider.
@@ -560,6 +560,58 @@ router.post(
   authorize([Role.PROVIDER]),
   ComplaintController.getPaymentQr,
 );
+
+/**
+ * @swagger
+ * /complaint/{id}/payment-status:
+ *   get:
+ *     summary: Where a job's payment stands (assigned PROVIDER, owning CUSTOMER, ADMIN)
+ *     description: >
+ *       Polled by radix while collecting and read by serwise before a wallet
+ *       payment. state is WAITING, PROCESSING, DECLINED, UNAPPLIED, PAID, CLOSED
+ *       or NOT_DUE. walletBalance is only returned to the customer.
+ *     tags: [Complaint]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+ *     responses:
+ *       200: { description: "{ payment: { state, totalAmount, walletPaid, remaining, walletAvailable, walletBalance?, failedPaymentId } }" }
+ *       404: { description: Not found, or not this user's job }
+ */
+router.get('/:id/payment-status', auth, ComplaintController.getPaymentStatus);
+
+/**
+ * @swagger
+ * /complaint/{id}/pay-wallet:
+ *   post:
+ *     summary: Pay all or part of a finished job from the wallet (CUSTOMER)
+ *     description: >
+ *       Up to the smaller of the wallet balance and the remaining amount. Paying
+ *       everything that's remaining closes the job. Retrying with the same
+ *       idempotencyKey never charges twice.
+ *     tags: [Complaint]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [amount, idempotencyKey]
+ *             properties:
+ *               amount: { type: number, description: Rupees }
+ *               idempotencyKey: { type: string, minLength: 8, maxLength: 100 }
+ *     responses:
+ *       200: { description: "{ payment: { paid, walletPaid, totalAmount, remaining, walletBalance, completed } }" }
+ *       400: { description: More than the balance or the remaining amount, or job not ready for payment }
+ *       404: { description: Not this customer's complaint }
+ *       409: { description: Already paid, a UPI payment is being processed, or the remaining amount changed }
+ */
+router.post('/:id/pay-wallet', auth, authorize([Role.CUSTOMER]), ComplaintController.payFromWallet);
 
 /**
  * @swagger

@@ -202,6 +202,7 @@ export class WalletService {
     amount: number,
     complaintId: string,
     tx: TxClient,
+    meta?: Record<string, unknown>,
   ) {
     if (amount <= 0) return;
 
@@ -225,7 +226,40 @@ export class WalletService {
         closingBalance,
         updateBalance: true,
         refId: complaintId,
+        ...(meta && { meta: meta as Prisma.InputJsonValue }),
       },
+    });
+  }
+
+  // The ledger row an earlier wallet payment for this complaint created with
+  // the same idempotency key, if any (the customer's app retrying after a
+  // dropped response). The key is only valid for the same job and amount.
+  static async findComplaintPaymentReplay(
+    userId: string,
+    complaintId: string,
+    amount: number,
+    idempotencyKey: string,
+    tx: TxClient = prisma,
+  ) {
+    const row = await tx.walletLedger.findFirst({
+      where: { userId, meta: { path: ['idempotencyKey'], equals: idempotencyKey } },
+    });
+    if (row && (row.refId !== complaintId || !money(row.amount).equals(money(amount)))) {
+      throw new ApiError(409, 'This payment request was already used for a different payment');
+    }
+    return row;
+  }
+
+  // Gives back what the customer had paid from their wallet when the job is
+  // cancelled before it was settled. Runs in the cancellation's transaction.
+  static async refundComplaintWalletPayment(userId: string, amount: number, complaintId: string, tx: TxClient) {
+    if (amount <= 0) return;
+    await WalletService.creditWalletTx(tx, {
+      userId,
+      amount,
+      source: WalletLedgerSource.REFUND,
+      refId:  complaintId,
+      meta:   { reason: 'complaint_cancelled' },
     });
   }
 
